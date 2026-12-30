@@ -8,7 +8,7 @@ priv fn close_reads(previous: u64, now: u64) -> bool {
 
 priv fn vote_window(q: Quorum) -> u64 needs { std.sys.Clock } {
     if !q.adaptive { return q.spin_ns }
-    if close_reads(q.previous_read,std.sys.Clock.now()) { return if q.local { 95000u64 } else { 85000u64 } }
+    if close_reads(q.previous_read,std.sys.Clock.now()) { return if q.local { 95000u64 } else { 65000u64 } }
     0
 }
 
@@ -38,9 +38,9 @@ priv fn observe_idle(mut q: Quorum, tick: u64) {
 // already arrived by the timed wakeup, back off the next sleep. A late
 // timer can otherwise add two successive scheduler stalls per request.
 priv fn tcp_wait(idle: u64,leader: bool,penalty: u64) -> i64 {
-    let margin=if leader { 31000u64 } else { 18000u64 }
+    let margin=if leader { 16000u64 } else { 6000u64 }
     if idle<=margin+penalty+5000 { return 0 }
-    let gap=(idle-margin-penalty)*2/3
+    let gap=(idle-margin-penalty)*3/4
     if gap>135000 { return 135000 }
     gap.to_i64()
 }
@@ -54,7 +54,7 @@ priv fn poll_burst(mut q: Quorum,mut events: [i32],total: u64) -> i32 needs { Sy
         if !close_reads(previous,now) { return 0 }
         let spacing=now-previous
         window=if q.local { burst_budget(spacing) }
-            else if q.idle_ns<120000 { 275000u64 } else { 480000u64 }
+            else if q.idle_ns<120000 { 215000u64 } else { 395000u64 }
         // Sleep on the entire descriptor set through part of a measured
         // gap. Traffic can wake the poll early. Idle servers do not spin.
         let gap=if !q.local { tcp_wait(q.idle_ns,q.leader==q.disk.node,q.late_ns) }
@@ -88,12 +88,12 @@ test "a lone read, idle gap or stale clock sample never arms a burst" {
 test "TCP waits track idle gaps without carrying a sample across a pause" {
     let q=Quorum {adaptive:true,previous_read:500}
     observe_idle(mut q,60500)
-    assert q.idle_ns==60000 && tcp_wait(q.idle_ns,false,0)==28000 && tcp_wait(q.idle_ns,true,0)==19333
+    assert q.idle_ns==60000 && tcp_wait(q.idle_ns,false,0)==40500 && tcp_wait(q.idle_ns,true,0)==33000
     observe_idle(mut q,140500)
     assert q.idle_ns==80000
     observe_idle(mut q,20500)
     assert q.idle_ns==20000
-    assert tcp_wait(60000,true,30000)==0
+    assert tcp_wait(60000,true,40000)==0
     assert tcp_wait(60000,true,0)<tcp_wait(60000,false,0)
     q.late_ns=5000
     observe_idle(mut q,1500000)
