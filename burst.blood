@@ -8,7 +8,13 @@ priv fn close_reads(previous: u64, now: u64) -> bool {
 
 priv fn vote_window(q: Quorum) -> u64 needs { std.sys.Clock } {
     if !q.adaptive { return q.spin_ns }
-    if close_reads(q.previous_read,std.sys.Clock.now()) { return if q.local { 95000u64 } else { 65000u64 } }
+    if close_reads(q.previous_read,std.sys.Clock.now()) {
+        if q.local { return 95000 }
+        // Do not poll for the entire network round trip when the last
+        // successful voter consistently needed more than our short budget.
+        if q.last_rpc_voter!=0 && q.probe_latency[q.last_rpc_voter]>45000 { return 0 }
+        return 16000
+    }
     0
 }
 
@@ -54,7 +60,8 @@ priv fn poll_burst(mut q: Quorum,mut events: [i32],total: u64) -> i32 needs { Sy
         if !close_reads(previous,now) { return 0 }
         let spacing=now-previous
         window=if q.local { burst_budget(spacing) }
-            else if q.idle_ns<120000 { 215000u64 } else { 395000u64 }
+            else if q.idle_ns<60000 { 70000u64 } else { 135000u64 }
+        if !q.local && q.leader!=q.disk.node { return 0 }
         // Sleep on the entire descriptor set through part of a measured
         // gap. Traffic can wake the poll early. Idle servers do not spin.
         let gap=if !q.local { tcp_wait(q.idle_ns,q.leader==q.disk.node,q.late_ns) }
