@@ -106,12 +106,29 @@ sudo unshare -n /usr/bin/python3 tests/partition.py
 
 [Cluster transitions](quorum.blood) · [Peer protocol](quorum_rpc.blood) · [Durable state](quorum_log.blood) · [Voter log](quorum_wal.blood) · [Group commit](group_commit.blood) · [Checkpoints](quorum_snapshot.blood) · [Client routing](cluster_client.blood)
 
-## Read latency in 0.6.0
+## Read latency in 0.7.0
 
-Use the normal three-voter configuration. On dedicated low-latency hosts you can add `--read-spin-us 400` to each server command. The option accepts 1 through 500 microseconds. Omit it for the default blocking behavior. It applies only to cluster servers. The voter format and protocol stay compatible with 0.5.1.
+Start voters with the normal command. The default now adapts to recent read activity. You can still request the 0.6.0 blocking behavior with `--read-spin-us 0`, or specify 1 through 500 microseconds for a fixed active polling window. These are server options only. Use the same configuration on all voters so the behavior is predictable after failover. There is no voter format change since 0.5.0.
 
 The leader sends an authenticated, empty AppendEntries request after it has a complete client GET. The fast path reuses the encoding of a matching term, leader and committed log prefix. The follower compares the entire request including its credentials, verifies its current state and replies over TLS. Changes in term or index, split frames and interrupted connections take the general protocol path or fail closed. No vote is reused across independent reads. There is no clock-based read lease.
 
-With polling enabled the leader briefly polls for an incoming vote before the standard bounded TLS read. After serving an eligible read or heartbeat, servers also poll the full descriptor set for the next event within one window. A busy stream can keep two cores occupied. This setting is a scheduling choice only. It changes no election or socket timeout. Compare [the cost and latency measurements](benchmarks/READS.md) before enabling it.
+The default returns to a blocking wait after an idle gap. Reads or eligible peer confirmations up to 1 ms apart activate bounded polling. The last spacing selects a window from 150 to 450 µs. The leader checks for an incoming vote for up to 200 µs before using its existing bounded TLS read. In an active burst the follower starts with an interruptible wait of 48 or 65 µs, included in the window. These are scheduling targets, not latency guarantees. Polling always includes the entire descriptor set. A follower can use an interruptible [ppoll](https://man7.org/linux/man-pages/man2/poll.2.html) wait before actively polling. [PR_SET_TIMERSLACK](https://man7.org/linux/man-pages/man2/PR_SET_TIMERSLACK.2const.html) sets timer slack for the cluster server thread. If this operation fails, the default falls back to blocking. It does not change the host timer configuration. Scheduling parameters are independent of the quorum checks, election deadline and socket timeout.
 
-Run `python3 tests/read_index.py` to check warmed connections after both peers are suspended and after another leader takes over. The [three-guest experiment](tests/power/README.md) exercises acknowledged data through abrupt virtual power loss and restart.
+A busy reader can use more CPU than blocking mode. Review [the comparison](benchmarks/ADAPTIVE.md) before selecting a mode on a shared server. The [earlier fixed-window test](benchmarks/READS.md) documents the original setting.
+
+## Recovery and read checks
+
+Run these only in a disposable Linux test environment with the server built, Python redis, OpenSSL, iproute2 and strace available.
+
+~~~sh
+python3 tests/read_index.py
+python3 tests/read_history.py --rounds 4 --count 256
+python3 tests/disk_boundaries.py
+sudo unshare -n python3 tests/partition.py --hold 60
+~~~
+
+- [Read index](tests/read_index.py) uses each scheduling mode, suspends both followers and checks the former leader after a replacement commits a new value.
+- [Read history](tests/read_history.py) orders completed operations on one non-expiring counter. It checks every pair of nonoverlapping intervals against the observed increment numbers and rejects a deliberately stale history. Leader changes occur between batches. Unknown outcomes after an in-flight failure require separate reconciliation.
+- [Storage boundaries](tests/disk_boundaries.py) discovers the actual file writes, syncs and renames on a disposable snapshot, append or rewrite. It repeats each case with an I/O error and a process kill, then reopens twice. This does not simulate a faulty controller or loss of the host page cache.
+- [Partitions](tests/partition.py) disconnects a leader in a new, empty Linux network namespace. It then blocks one direction of peer traffic at a time while keeping direct clients connected. The hold value is in seconds for each one-way outage.
+- The [three-guest experiment](tests/power/README.md) uses separate virtual kernels and ext4 disks for abrupt shutdown. Use BKV_TEST_CLOCK_STEP to vary guest wall clocks. Expiry requires synchronized time. The guests still share one physical host.

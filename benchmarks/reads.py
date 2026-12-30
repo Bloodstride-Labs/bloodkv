@@ -10,6 +10,7 @@ import platform
 import subprocess
 import tempfile
 import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from statistics import median
 
@@ -29,10 +30,13 @@ def cpu_ticks(pids):
     )
 
 
-def measure(home, program, is_voter, count, spin, pin):
+@contextmanager
+def load_target(home, program, is_voter, spin, pin):
     launch = voters if is_voter else reference
     options = (
-        {"server_args": ("--read-spin-us", str(spin))} if spin and is_voter else {}
+        {"server_args": ("--read-spin-us", str(spin))}
+        if spin is not None and is_voter
+        else {}
     )
     with launch(home, program, **options) as (primary, followers, group):
         if is_voter:
@@ -69,33 +73,38 @@ def measure(home, program, is_voter, count, spin, pin):
                 c.execute_command("READONLY")
                 for k, v in rows:
                     assert c.get(k) == v
-        # Each sample includes the client library and a verified TLS round trip.
-        for k, v in rows:
-            assert checked(primary, ("GET", k), not is_voter) == v
-        if pin:
-            os.sched_setaffinity(0, {pin[0]})
-        ticks = cpu_ticks(pids)
-        times = []
-        start = time.perf_counter_ns()
-        for i in range(count):
-            k, expected = rows[i % len(rows)]
-            cmd = ("GET", k)
-            begin = time.perf_counter_ns()
-            actual = checked(primary, cmd, not is_voter)
-            end = time.perf_counter_ns()
-            assert actual == expected, k
-            times.append(end - begin)
-        elapsed = time.perf_counter_ns() - start
-        used_ns = (cpu_ticks(pids) - ticks) * 10**9 // os.sysconf("SC_CLK_TCK")
-        print(
-            "median/p95 us",
-            round(median(times) / 1e3, 1),
-            round(sorted(times)[math.ceil(0.95 * count) - 1] / 1e3, 1),
-            "ops/s",
-            round(count * 1e9 / elapsed),
-            flush=True,
-        )
-        return {"ns": times, "elapsed_ns": elapsed, "server_cpu_ns": used_ns}
+        yield primary, rows, is_voter, pids
+
+
+def sample(target, count, pin):
+    primary, rows, is_voter, pids = target
+    # Each sample includes the client library and a verified TLS round trip.
+    for k, v in rows:
+        assert checked(primary, ("GET", k), not is_voter) == v
+    if pin:
+        os.sched_setaffinity(0, {pin[0]})
+    ticks = cpu_ticks(pids)
+    times = []
+    start = time.perf_counter_ns()
+    for i in range(count):
+        k, expected = rows[i % len(rows)]
+        cmd = ("GET", k)
+        begin = time.perf_counter_ns()
+        actual = checked(primary, cmd, not is_voter)
+        end = time.perf_counter_ns()
+        assert actual == expected, k
+        times.append(end - begin)
+    elapsed = time.perf_counter_ns() - start
+    used_ns = (cpu_ticks(pids) - ticks) * 10**9 // os.sysconf("SC_CLK_TCK")
+    print(
+        "median/p95 us",
+        round(median(times) / 1e3, 1),
+        round(sorted(times)[math.ceil(0.95 * count) - 1] / 1e3, 1),
+        "ops/s",
+        round(count * 1e9 / elapsed),
+        flush=True,
+    )
+    return {"ns": times, "elapsed_ns": elapsed, "server_cpu_ns": used_ns}
 
 
 def main():
@@ -104,8 +113,17 @@ def main():
         ap.add_argument("--" + n, required=True)
     ap.add_argument("--rounds", type=int, default=6)
     ap.add_argument("--count", type=int, default=2048)
-    ap.add_argument("--spin-us", type=int, default=0)
+    ap.add_argument("--spin-us", type=int)
+    ap.add_argument(
+        "--previous",
+        help="compare the 0.6.0 executable in default and fixed 400 us modes",
+    )
     ap.add_argument("--pin", action="store_true")
+    ap.add_argument(
+        "--interleave",
+        action="store_true",
+        help="keep all clusters open between rounds to reduce host drift",
+    )
     args = ap.parse_args()
     original = os.sched_getaffinity(0)
     pin = sorted(original)[:4] if args.pin else []
@@ -114,6 +132,13 @@ def main():
     if args.count < 16 or args.rounds < 1 or Path(args.out).exists():
         ap.error("use fresh output and positive sizes")
     binaries = {"BloodKV": args.engine, "Redis": args.redis, "Valkey": args.valkey}
+    if args.previous:
+        if args.spin_us is not None or args.rounds % 10:
+            ap.error(
+                "--previous requires default settings and a multiple of ten rounds"
+            )
+        binaries["BloodKV previous"] = args.previous
+        binaries["BloodKV previous 400"] = args.previous
     data = {
         "versions": {},
         "rounds": [],
@@ -122,12 +147,13 @@ def main():
         "samples": args.count,
         "cpus": pin,
         "spin_us": args.spin_us,
+        "interleaved": args.interleave,
     }
     for name, binary in binaries.items():
         binary = Path(binary).resolve()
         binaries[name] = str(binary)
         version = subprocess.check_output(
-            [binary, "version" if name == "BloodKV" else "--version"],
+            [binary, "version" if name.startswith("BloodKV") else "--version"],
             text=True,
             stderr=subprocess.STDOUT,
         ).strip()
@@ -135,23 +161,42 @@ def main():
             "version": version,
             "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         }
-    orders = list(itertools.permutations(binaries))
-    for r in range(args.rounds):
-        for name in orders[r % len(orders)]:
-            print(r + 1, name, flush=True)
-            with tempfile.TemporaryDirectory() as home:
-                try:
-                    metrics = measure(
-                        home,
-                        binaries[name],
-                        name == "BloodKV",
-                        args.count,
-                        args.spin_us,
-                        pin,
-                    )
-                finally:
-                    os.sched_setaffinity(0, original)
-            data["rounds"].append(dict(round=r + 1, engine=name, **metrics))
+    if args.previous:
+        # Balanced five-way crossover. Each configuration occupies each
+        # position twice, with every other configuration preceding it twice.
+        names = list(binaries)
+        orders = [[names[(n + i) % 5] for n in [0, 1, 4, 2, 3]] for i in range(5)]
+        orders += [order[::-1] for order in orders]
+    else:
+        orders = list(itertools.permutations(binaries))
+
+    def prepare(name, resources):
+        home = resources.enter_context(tempfile.TemporaryDirectory())
+        return resources.enter_context(
+            load_target(
+                home,
+                binaries[name],
+                name.startswith("BloodKV"),
+                400 if name == "BloodKV previous 400" else args.spin_us,
+                pin,
+            )
+        )
+
+    with ExitStack() as persistent:
+        live = {}
+        if args.interleave:
+            for name in binaries:
+                live[name] = prepare(name, persistent)
+        for r in range(args.rounds):
+            for name in orders[r % len(orders)]:
+                print(r + 1, name, flush=True)
+                with ExitStack() as single:
+                    target = live[name] if live else prepare(name, single)
+                    try:
+                        metrics = sample(target, args.count, pin)
+                    finally:
+                        os.sched_setaffinity(0, original)
+                data["rounds"].append(dict(round=r + 1, engine=name, **metrics))
     with open(args.out, "x") as f:
         json.dump(data, f, separators=(",", ":"))
         f.write("\n")

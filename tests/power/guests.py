@@ -1,6 +1,8 @@
 """Isolated Ethernet switch and power controller for three disposable guests."""
 
 import contextlib
+import itertools
+import os
 import queue
 import secrets
 import socket
@@ -11,6 +13,9 @@ import time
 from pathlib import Path
 
 kernel = Path(sys.argv[1])
+step = int(os.environ.get("BKV_TEST_CLOCK_STEP", "0"))
+if not 0 <= step <= 3600:
+    raise ValueError("clock step must be between 0 and 3600 seconds")
 assert kernel.is_file() and Path("initrd.gz").is_file()
 procs = {}
 ports = {}
@@ -84,6 +89,10 @@ def start(i):
         "-drive",
         f"file=disk{i},if=virtio,format=raw,cache=none",
     ]
+    if step:
+        # Change only the disposable guest RTC. Keep test certificates valid.
+        when = time.gmtime(time.time() + step * (i - 1))
+        flags.extend(["-rtc", "base=" + time.strftime("%Y-%m-%dT%H:%M:%S", when)])
     proc = sp.Popen(
         flags, pass_fds=[b.fileno()], stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.STDOUT
     )
@@ -122,8 +131,11 @@ def cli(i, command):
 def startup():
     for i in (1, 2, 3):
         start(i)
-    for i in procs:
-        wait(i, "GUEST_READY")
+    stamps = [int(wait(i, "GUEST_READY ")) for i in procs]
+    if step >= 60:
+        for a, b in itertools.pairwise(stamps):
+            assert abs((b - a) - step) < 30, stamps
+    print("Guest wall clocks", stamps, flush=True)
     time.sleep(7)
 
 

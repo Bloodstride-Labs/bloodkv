@@ -168,6 +168,9 @@ priv fn start_cluster(mut db: Store,config: Options,secret: Vec<u8>) -> u8 needs
     let j=Journal {file:""}
     j.ready=false
     j.quorum=Quorum { voters:cfg.voters.clone(),key:peers,ctx,spin_ns:config.spin_us*1000 }
+    // PR_SET_TIMERSLACK affects this server thread only. If unavailable,
+    // use the blocking mode instead of assuming any timer precision.
+    j.quorum.adaptive= !config.fixed_spin && System.prctl(29,1,0,0,0)==0
     j.quorum.links=Vec.filled<Stream>(4,Stream { fd:-1,tls:0 })
     defer { for i in 1..4u64 { close_link(mut j.quorum,i) } }
     open_quorum(mut j.quorum,cfg,node)?

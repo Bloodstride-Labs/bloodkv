@@ -1,5 +1,7 @@
 # Replicated durability benchmark
 
+[Current single-client reads and CPU measurements](ADAPTIVE.md)
+
 This comparison covers one logical shard, three local server processes and verified TLS per engine. BloodKV commits through a voting majority. Redis and Valkey run in cluster mode with one slot owner and two replicas, all with append-only persistence and appendfsync always. The tests exercise steady-state replication. Their election and read semantics differ. This is not a comparison of horizontal sharding, geographical replication or failover safety.
 
 **Read each cell as median milliseconds / p95 milliseconds / operations per second.** Lower latencies and higher rates are better. The latency columns pool all 768 measured client operations per cell. Throughput is the median of the six round rates, including scheduling. A rate is not the reciprocal of the median.
