@@ -105,6 +105,11 @@ struct Options {
 }
 
 priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, System } fails { Invalid } {
+    if !args.is_empty() && args[0]=="migrate-cluster" {
+        require(args.len()==3)?
+        migrate(args[1],std.text.parse_u64(args[2]) ?? 0)?
+        return 0
+    }
     if !args.is_empty() && args[0]=="init-cluster" {
         require(args.len()==3)?
         initialize(args[1],std.text.parse_u64(args[2]) ?? 0)?
@@ -130,7 +135,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
             std.sys.Stdio.eprintln("  [--allow-replication | --replica-of IPV4:PORT --upstream-ca PEM [--upstream-name DNS]]")
             std.sys.Stdio.eprintln("bloodkv-cli [--host IPV4] [-p 6380] [--tls-ca PEM --tls-name DNS] [--password-file FILE] COMMAND [ARG ...]")
             std.sys.Stdio.eprintln("bloodkv recover-aof INPUT NEWFILE")
-            std.sys.Stdio.eprintln("bloodkv init-cluster FILE NODE")
+            std.sys.Stdio.eprintln("bloodkv init-cluster FILE NODE or bloodkv migrate-cluster FILE NODE")
             std.sys.Stdio.eprintln("bloodkv serve --cluster FILE --node N --peer-key-file FILE --peer-ca CA --tls-cert PEM --tls-key PEM --password-file FILE")
             std.sys.Stdio.eprintln("bloodkv-cli --cluster FILE --tls-ca CA --password-file FILE COMMAND [ARG ...]")
             return 0
@@ -235,7 +240,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
         return 2
     }
     if !server {
-        if args.len()==1 && args[0]=="version" { std.sys.Stdio.eprintln("bloodkv 0.4.0");return 0 }
+        if args.len()==1 && args[0]=="version" { std.sys.Stdio.eprintln("bloodkv 0.5.0");return 0 }
         return client(config,args,at,secret)?
     }
     require(at==args.len())?

@@ -1,0 +1,82 @@
+namespace bloodkv
+
+// Each peer can have at most one outstanding message. Dispatch both
+// requests before flushing the leader's entry. Followers must flush
+// before replying. Never count a write, timeout, or stale-term reply.
+priv fn broadcast(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
+    let last=q.disk.last
+    let term=q.disk.term
+    let sent=Vec.new<u64>()
+    let through=Vec.filled<u64>(4,0)
+    let now=std.sys.Clock.now()
+    for to in 1..4u64 {
+        if to==q.disk.node || q.retry[to]>now { continue }
+        let at=q.next[to]
+        if at<=q.disk.floor { continue }
+        let prev=at-1
+        let m=Packet { op:"append",from:q.disk.node,term,prev,prior:term_at(q,prev)?,commit:q.disk.committed }
+        if at<=last {
+            let entry=q.entries[at-q.disk.floor-1]
+            m.extra=entry.term
+            m.bytes=entry.effect.clone()
+            through[to]=at
+        } else { through[to]=prev }
+        try {
+            transmit(mut q,to,m)?
+            sent.push(to)
+        } catch { Invalid {} => {
+            close_link(mut q,to)
+            q.retry[to]=std.sys.Clock.now()+400000000
+        } }
+    }
+    flush_voter(mut q)?
+    let confirmed=false
+    let highest=term
+    for to in sent {
+        let response=try { receive_answer(q.links[to])? } catch { Invalid {} => {
+            close_link(mut q,to)
+            q.retry[to]=std.sys.Clock.now()+400000000
+            continue
+        } }
+        if response.term>highest { highest=response.term }
+        if response.term!=term { continue }
+        if response.ok {
+            q.next[to]=through[to]+1
+            if through[to]==last { confirmed=true }
+        } else if q.next[to]>1 {
+            let prior=q.next[to]-1
+            q.next[to]=if response.hint<prior { response.hint+1 } else { prior }
+        }
+    }
+    if highest>term { step_down(mut q,highest)?;return false }
+    // Also advance a laggard even if the other voter was sufficient.
+    // Snapshot transfer and prefix repair use the bounded catch-up path.
+    if confirmed {
+        for to in 1..4u64 {
+            if to!=q.disk.node && q.next[to]<=last && q.retry[to]<=now {
+                let _=catch_up(mut q,to)?
+                if q.leader!=q.disk.node { return false }
+            }
+        }
+        q.heartbeat=std.sys.Clock.now()+250000000
+    }
+    confirmed
+}
+
+// Read-index confirmation only needs one *new* reply from a second voter.
+// Normal heartbeat scheduling still reaches all voters, even under read load.
+priv fn read_quorum(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
+    if q.leader!=q.disk.node { return false }
+    if q.disk.committed==q.disk.last && !q.flushing {
+        let term=q.disk.term
+        let last=q.disk.last
+        let m=Packet { op:"append",from:q.disk.node,term,prev:last,prior:term_at(q,last)?,commit:last }
+        for to in 1..4u64 {
+            if to==q.disk.node || q.next[to]!=last+1 { continue }
+            let answer=contact(mut q,to,m)?
+            if q.leader!=q.disk.node || q.disk.term!=term { return false }
+            if answer.ok && answer.term==term { return true }
+        }
+    }
+    majority(mut q)?
+}

@@ -25,3 +25,7 @@ Cluster mode requires TLS, a shared peer key and a separate client password. Mem
 An isolated voter cannot serve confirmed data operations. Process status and INFO remain diagnostic only. An uncertain write may be present after failover. Read [the recovery limitations](CLUSTER.md#recovery-and-operations) before operating a cluster. No external review or formal verification has been completed.
 
 Report suspected vulnerabilities privately to the [maintainer](https://github.com/harshitgupta31415) with the affected commit and a minimal synthetic example.
+
+## Voter upgrade safety
+
+Do not mix 0.4.0 and 0.5.0 voter binaries. Follow the [offline migration steps](CLUSTER.md#upgrade-from-040). Corrupt or incomplete voter logs must fail closed. Never apply the standalone recover-aof command to quorum state. Connection reuse keeps authentication and roster validation on every peer frame. Each reply is consumed before sending another message to the same peer.

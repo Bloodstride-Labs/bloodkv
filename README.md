@@ -2,13 +2,19 @@
 
 A key-value server and command-line client written in Blood. Use it to exercise Redis-style string commands, local caching, expiry and counters with an existing RESP2 client.
 
-**Experimental 0.4.0 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+**Experimental 0.5.0 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+
+## Cluster performance
+
+In the [three-node TLS comparison](benchmarks/DURABLE.md) with eight clients, BloodKV handled 679 SETs, 891 increments and 762 eight-key MSETs per second at the median of six rounds. Each successful write required two durable copies. BloodKV led the tested write workloads and eight-client GET. At one client, quorum-confirmed GET took 0.453 ms at the median versus 0.249 ms on Redis and 0.253 ms on Valkey for local primary reads.
 
 ## Synchronous replication and automatic failover
 
 Use [the three-voter guide](CLUSTER.md) for a TLS-only, fixed-membership cluster. A write needs durable confirmation from the leader and at least one other voter. An available majority can elect a replacement. If a voter loses contact with both peers, it cannot serve data reads or acknowledge writes. The cluster CLI discovers the leader and does not automatically resend a mutation after an uncertain result.
 
 Use separate private directories. Configure a shared voter key distinct from the client password, per-member TLS certificates, and identical membership on every node. The single-host demonstration is for testing. This mode adds quorum round trips and disk flushes. The standalone numbers below do not measure its performance.
+
+**Upgrade from 0.4.0** — Voter storage changed in 0.5.0. Read the [offline migration procedure](CLUSTER.md#upgrade-from-040) before switching binaries. Existing snapshot and standalone append-only modes keep their formats.
 
 ## Unpipelined GET
 
@@ -20,7 +26,7 @@ Download the bloodkv-linux-amd64 artifact from a successful main run, extract it
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./bloodkv_0.4.0_amd64.deb
+sudo apt install ./bloodkv_0.5.0_amd64.deb
 mkdir -m 700 cache-demo
 cd cache-demo
 bloodkv serve --port 6380 --snapshot cache.bkv

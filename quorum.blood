@@ -25,7 +25,7 @@ priv fn step_down(mut q: Quorum, term: u64) needs { System,std.sys.Clock,std.sys
     if term>q.disk.term {
         q.disk.term=term
         q.disk.vote=0
-        save_term(q.disk)?
+        checkpoint_state(mut q)?
     }
     q.leader=0
     q.receiving=0
@@ -44,7 +44,7 @@ priv fn receive_vote(mut q: Quorum,m: Packet) -> bool needs { System,std.sys.Clo
     }
     if m.term!=q.disk.term || (q.disk.vote!=0 && q.disk.vote!=m.from) { return false }
     q.disk.vote=m.from
-    save_term(q.disk)?
+    checkpoint_state(mut q)?
     delay_election(mut q)?
     true
 }
@@ -59,17 +59,15 @@ priv fn append_entries(mut db: Store,mut q: Quorum,m: Packet) -> bool needs { Sy
             // Never remove an entry known committed. Ignore the conflicting
             // suffix durably before publishing any replacement entry.
             if through<=q.disk.committed { return false }
-            q.disk.last=m.prev
-            save_term(q.disk)?
+            truncate_tail(mut q,m.prev)?
         }
         if through>q.disk.last {
             append_vote_log(mut q,Entry { term:m.extra,effect:m.bytes.clone() })?
-        } else if read_entry(through)?.effect!=m.bytes { return false }
+        } else if q.entries[through-q.disk.floor-1].effect!=m.bytes { return false }
     }
     let commit=if m.commit<through { m.commit } else { through }
     if commit>q.disk.committed {
         q.disk.committed=commit
-        save_term(q.disk)?
         apply_committed(mut db,mut q)?
         compact_quorum(db,mut q)?
     }
@@ -94,7 +92,11 @@ priv fn contact(mut q: Quorum, to: u64, m: Packet) -> Answer needs { System,std.
     if q.leader==q.disk.node && q.retry[to]>std.sys.Clock.now() {
         return Answer { term:0,ok:false,hint:0 }
     }
-    let reply=try { rpc(q,to,m)? } catch { Invalid {} => {
+    let reply=try {
+        transmit(mut q,to,m)?
+        receive_answer(q.links[to])?
+    } catch { Invalid {} => {
+        close_link(mut q,to)
         // Avoid head-of-line blocking on every client command when one
         // voter is unavailable. Never count a skipped peer as a vote.
         q.retry[to]=std.sys.Clock.now()+400000000
@@ -132,7 +134,7 @@ priv fn catch_up(mut q: Quorum, to: u64) -> bool needs { System,std.sys.Fs,std.s
         let term=term_at(q,prev)?
         let m=Packet { op:"append",from:q.disk.node,term:q.disk.term,prev,prior:term,commit:q.disk.committed }
         if at<=q.disk.last {
-            let entry=read_entry(at)?
+            let entry=q.entries[at-q.disk.floor-1]
             m.extra=entry.term
             m.bytes=entry.effect.clone()
         }
@@ -150,6 +152,8 @@ priv fn catch_up(mut q: Quorum, to: u64) -> bool needs { System,std.sys.Fs,std.s
 }
 
 priv fn majority(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
+    if q.leader!=q.disk.node { return false }
+    if broadcast(mut q)? { return true }
     if q.leader!=q.disk.node { return false }
     // A newly elected leader may have just one reachable peer and that
     // peer may need more than a single batch. Continue while it is making
@@ -194,7 +198,7 @@ priv fn elect(mut db: Store, mut q: Quorum) needs { System,std.sys.Fs,std.sys.Cl
     if !request_votes(mut q,true)? { return }
     q.disk.term+=1
     q.disk.vote=q.disk.node
-    save_term(q.disk)?
+    checkpoint_state(mut q)?
     if !request_votes(mut q,false)? { return }
     q.leader=q.disk.node
     q.next=Vec.filled<u64>(4,q.disk.last+1)
@@ -205,14 +209,16 @@ priv fn elect(mut db: Store, mut q: Quorum) needs { System,std.sys.Fs,std.sys.Cl
     append_vote_log(mut q,item)?
     if !majority(mut q)? { return }
     q.disk.committed=q.disk.last
-    save_term(q.disk)?
+    save_commit(mut q)?
     apply_committed(mut db,mut q)?
     compact_quorum(db,mut q)?
 }
 
 priv fn tick_quorum(mut db: Store,mut q: Quorum, now: u64) needs { System,std.sys.Clock,std.sys.Fs } fails { Invalid } {
     if q.leader==q.disk.node {
-        if now>=q.heartbeat { let _=majority(mut q)? }
+        if now>=q.heartbeat {
+            if majority(mut q)? { save_commit(mut q)? }
+        }
     } else if now>=q.election { elect(mut db,mut q)? }
 }
 

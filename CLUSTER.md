@@ -4,6 +4,25 @@ BloodKV 0.4.0 adds an experimental fixed-membership mode with automatic leader e
 
 Use trusted, private test systems. The implementation follows the election, replication and current-term commit rules in [Raft](https://raft.github.io/raft.pdf). It has not had an independent consensus or security review. The tests use separate processes and simulated partitions on one Linux machine. There is no supported live membership change, import of an existing standalone database, or recovery from loss of a majority of the durable stores.
 
+## Upgrade from 0.4.0
+
+Version 0.5.0 changes voter storage. It does not change the standalone snapshot or append-only formats. **Plan a full cluster outage.** A mixed-version cluster or in-place binary rollback is unsupported.
+
+1. Quiesce applications. Confirm that all three voters agree on the leader and commit index. Stop every voter and keep a consistent offline backup of all original data directories, member configuration and credentials.
+2. With 0.5.0 installed, run `bloodkv migrate-cluster /absolute/path/to/members.json 1` inside the original voter 1 directory. Use the original IDs 2 and 3 in the other directories. The process locks each store, validates the old records and replaces its state pointer only after writing the new format. Do not run init-cluster again.
+3. Restart all three with their existing IDs and credentials. Verify state through the cluster-aware CLI. Restore application traffic only after checking expected values, expirations and failover.
+4. If migration fails before resuming writes, stop the services and restore the complete 0.4.0 backup with the matching binaries. A pre-upgrade backup cannot contain later writes. Never roll back a single active voter from an old copy.
+
+Test a copy first with [the offline migration test](tests/upgrade.py). Run it from the 0.5.0 checkout with `/usr/bin/python3 tests/upgrade.py /path/to/bloodkv-0.4.0`. It uses disposable data and an authentic earlier executable.
+
+## Durable acknowledgements
+
+Each voter stores an atomic checkpoint and a chained, length-delimited write-ahead log in quorum/state. A follower syncs an entry before sending a positive response. The leader sends append requests to both followers, overlaps its own disk flush with theirs and checks both term and index. It requires its own durable copy and a fresh durable majority. The entry contains the final key effects and absolute deadlines.
+
+The commit index in memory can be ahead of its persisted watermark. This index is recorded with the next append, on an idle leader heartbeat, or in a state checkpoint. A successful mutation never waits for a future flush of its **data**. On recovery, a voter applies only the confirmed prefix. A newly elected leader commits a current-term barrier before serving reads. A missing reply still leaves an ambiguous result.
+
+Up to eight small, complete requests received from separate clients in the same poll cycle may share one log entry. Each observes earlier operations in that group. A changed key is recorded once with its final state. Replies stay buffered until consensus. No artificial batching delay is used. Cluster GET still requests a fresh confirmation from a second voter. See the [replicated measurements](benchmarks/DURABLE.md).
+
 ## Run three local voters
 
 For this demonstration install the Ubuntu package, Python 3 and OpenSSL, then use a new private directory as an ordinary user. The standalone CLI is also available from the extracted build. Use a different, random group identifier for every independent cluster.
@@ -59,7 +78,7 @@ Stop the process reported as master. Keep the other two running. After the elect
 - A direct connection to a follower returns MOVED for data access if the leader is known. An election or loss of quorum can return CLUSTERDOWN. An ambiguous post-append failure returns TRYAGAIN or a disconnect. Reconcile application state before retrying a non-idempotent write such as INCR.
 - Direct INFO replication returns local role, leader ID, term, committed index, last log index and snapshot index. A role observation may be stale. PING is a liveness check. Neither assertion guarantees an active voting majority.
 - Cluster reads ask a fresh majority for confirmation. Leaders do not rely on an unexpired local-clock lease. Uncommitted changes are discarded from the serving state on acknowledgement failure. A later legitimate leader may still commit the entry, so an unknown result is not a rollback guarantee.
-- Votes, terms and commit pointers are persisted. Elections include a pre-vote and a current-term barrier entry. The leader periodically confirms authority, and an unavailable member does not count toward quorum. The election timeout is randomized from 2.4 to 4 seconds. Discovery, disk flush and network delays can make observed failover longer.
+- Votes and terms are durable before a positive reply. The commit watermark is checkpointed as described above. Elections include a pre-vote and a current-term barrier entry. The leader periodically confirms authority, and an unavailable member does not count toward quorum. The election timeout is randomized from 2.4 to 4 seconds. Discovery, disk flush and network delays can make observed failover longer.
 - Committed effects contain final values and absolute expiry deadlines. Keep member clocks synchronized. Cluster mutation requests are limited to 256 KiB. The standalone payload budget and key count limit still apply. The cluster manages its own log and checkpoints. Do not pass --appendonly, --snapshot, --replica-of or --allow-replication in this mode.
 - A checkpoint is published after 256 committed entries. A lagging voter can install an image in bounded chunks, then resume normal replication. Reads and writes can pause during catch-up. The current implementation uses blocking peer calls with short timeouts and is intended for private, low-latency networks.
 
@@ -67,7 +86,7 @@ Stop the process reported as master. Keep the other two running. After the elect
 
 Put each voter on independent storage. Monitor storage space, time synchronization, certificate expiry, leader changes, commit lag, client errors and latency. Use separate failure domains before evaluating host failure. For planned maintenance stop one voter at a time, retain its full directory and wait for catch-up before touching another.
 
-A corrupt voter or a reordered configuration should refuse startup. Preserve the files and request operator review. Do not edit term, vote or commit metadata. Do not copy one voter's identity into a second running instance. If two voters are unavailable, restore those original voters with intact state before resuming writes. Quorum replication does not replace backups. Take consistent offline backups of complete voter directories and keep configuration and credentials separately protected.
+A corrupt voter, a truncated log or a reordered configuration should refuse startup. Preserve the files and request operator review. Do not edit term, vote or commit metadata. Do not copy one voter's identity into a second running instance. If two voters are unavailable, restore those original voters with intact state before resuming writes. Quorum replication does not replace backups. Take consistent offline backups of complete voter directories and keep configuration and credentials separately protected.
 
 ## Validation
 
@@ -76,8 +95,9 @@ Run from the checkout after building. The partition test requires a disposable V
 ~~~sh
 /usr/bin/python3 tests/cluster.py
 /usr/bin/python3 tests/quorum_fault.py
+/usr/bin/python3 tests/voter_wal.py
 /usr/bin/python3 tests/quorum_recovery.py
 sudo unshare -n /usr/bin/python3 tests/partition.py
 ~~~
 
-[Cluster transitions](quorum.blood) · [Peer protocol](quorum_rpc.blood) · [Durable state](quorum_log.blood) · [Checkpoints](quorum_snapshot.blood) · [Client routing](cluster_client.blood)
+[Cluster transitions](quorum.blood) · [Peer protocol](quorum_rpc.blood) · [Durable state](quorum_log.blood) · [Voter log](quorum_wal.blood) · [Group commit](group_commit.blood) · [Checkpoints](quorum_snapshot.blood) · [Client routing](cluster_client.blood)
