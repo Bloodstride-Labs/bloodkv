@@ -2,11 +2,11 @@
 
 A key-value server and command-line client written in Blood. Use it to exercise Redis-style string commands, local caching, expiry and counters with an existing RESP2 client.
 
-**Experimental 0.5.0 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+**Experimental 0.5.1 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 ## Cluster performance
 
-In the [three-node TLS comparison](benchmarks/DURABLE.md) with eight clients, BloodKV handled 679 SETs, 891 increments and 762 eight-key MSETs per second at the median of six rounds. Each successful write required two durable copies. BloodKV led the tested write workloads and eight-client GET. At one client, quorum-confirmed GET took 0.453 ms at the median versus 0.249 ms on Redis and 0.253 ms on Valkey for local primary reads.
+In the [three-node TLS comparison](benchmarks/DURABLE.md) with eight clients, BloodKV 0.5.0 handled 679 SETs, 891 increments and 762 eight-key MSETs per second at the median of six rounds. Each successful write required two durable copies. BloodKV led the tested write workloads and eight-client GET. At one client, quorum-confirmed GET took 0.453 ms at the median versus 0.249 ms on Redis and 0.253 ms on Valkey for local primary reads.
 
 ## Synchronous replication and automatic failover
 
@@ -26,7 +26,7 @@ Download the bloodkv-linux-amd64 artifact from a successful main run, extract it
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./bloodkv_0.5.0_amd64.deb
+sudo apt install ./bloodkv_0.5.1_amd64.deb
 mkdir -m 700 cache-demo
 cd cache-demo
 bloodkv serve --port 6380 --snapshot cache.bkv
