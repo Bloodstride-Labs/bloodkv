@@ -34,8 +34,10 @@ priv fn prepare_probe(mut q: Quorum) {
         bytes:std.bytes.of_str("batch")})
     let expected=std.bytes.Bytes.new()
     request(mut expected,[std.bytes.of_str("$term"),[49],std.bytes.of_str("$index")])
-    let offer=encode_packet(q,Packet {op:"append",from:leader,term,prev:index,prior:term,commit:index,
-        bytes:std.bytes.of_str("read/1")})
+    let offer=if !q.local && leader==q.disk.node {
+        encode_packet(q,Packet {op:"append",from:leader,term,prev:index,prior:term,commit:index,
+            bytes:std.bytes.of_str("read/1")})
+    } else { std.bytes.Bytes.new() }
     let accepted=std.bytes.Bytes.new()
     request(mut accepted,[std.bytes.of_str("$term"),std.bytes.of_str("R1"),std.bytes.of_str("$index")])
     let compact=std.bytes.Bytes.new()

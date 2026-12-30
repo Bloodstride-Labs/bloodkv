@@ -6,6 +6,8 @@ A key-value server and command-line client written in Blood. Use it to exercise 
 
 ## Single TCP reads and storage stalls
 
+Version 0.11.0 negotiates shorter read requests on an authenticated TLS connection to a voter. A serial GET still waits for a new matching response. An older voter continues to receive full requests. The [read confirmation guide](CLUSTER.md#compact-tcp-confirmations-in-0110) covers compatibility, metrics and failure tests. Use [the comparison procedure](benchmarks/CONFIRM.md) to compare the new release with 0.10.2, Redis and Valkey. Smaller requests alone do not guarantee lower latency or CPU time.
+
 Version 0.10.2 protects the previous voter journal prefix on a short append followed by a write error. Affected voters stop and require a restart after space is restored. See [disk exhaustion](CLUSTER.md#disk-exhaustion-in-0102).
 
 Version 0.10.1 measures idle time separately from request processing to adjust TCP wakeups for short bursts, checks every serial GET against a new peer response and waits for delayed durable acknowledgements under a shared deadline. See [the single-read experiment](benchmarks/SERIAL.md) and [the recovery policy](CLUSTER.md#storage-stalls-in-0100). A network round trip to a second voter costs CPU and latency. The earlier pipeline numbers describe a different workload.

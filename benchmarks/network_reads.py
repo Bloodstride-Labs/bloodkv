@@ -203,6 +203,10 @@ def timed(client, is_voter, read, clocks, name, depth, count, r):
         if depth == 1:
             assert checks == count and after["pipeline_gets"] == before["pipeline_gets"]
             assert after["pipeline_groups"] == before["pipeline_groups"]
+            if name == "BloodKV":
+                compact = after["compact_read_checks"] - before["compact_read_checks"]
+                assert 0 < compact <= count
+                assert after["probe_request_bytes"] > before["probe_request_bytes"]
     return {
         "name": name,
         "round": r,

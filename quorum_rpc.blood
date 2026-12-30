@@ -29,6 +29,10 @@ priv fn peer_frame(mut db: Store,mut q: Quorum,args: Vec<Vec<u8>>,mut c: Peer) n
         Invalid {} => { c.outbox.push_str("-ERR invalid cluster packet\r\n");return }
     }
     c.quitting=false
+    if c.binding.leader!=m.from || c.binding.term!=m.term || c.binding.index!=m.prev ||
+        m.op!="append" || m.extra!=0 {
+        c.binding=ReadBinding {}
+    }
     let reply=peer_request(mut db,mut q,m)?
     let accepted=false
     if reply.ok && m.op=="append" && m.extra==0 && m.prev==q.disk.committed && m.commit==m.prev &&
