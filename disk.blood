@@ -6,15 +6,17 @@ priv fn save(db: Store) -> bool needs { std.sys.Fs, System } {
     if db.file.is_empty() { return false }
     let pending="${db.file}.pending"
     let out=std.bytes.Bytes.new()
-    out.push_str("BKV1\n")
+    out.push_str("BKV2\n")
     for key in db.data.keys() {
         let item=get_value(db,key)
         let expiry=std.bytes.of_str("${item.expires}")
         request(mut out,[key.clone(),item.bytes.clone(),expiry])
     }
     out.push_str("END\n")
+    let checksum=System.crc(0,out.view_of(),out.len().to_u32())
+    out.push_u32_le(checksum.to_u32())
     try {
-        std.sys.Fs.write(pending,out.view_of().to_vec())?
+        std.sys.Fs.write_durable(pending,out.view_of(),.Stable)?
         std.sys.Fs.rename(pending,db.file)?
         let dir=System.open(z("."),0x90000,0)
         if dir<0 { return false }
@@ -24,8 +26,19 @@ priv fn save(db: Store) -> bool needs { std.sys.Fs, System } {
     } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn restore(mut db: Store, bytes: [u8], now: i64) fails { Invalid, Partial } {
-    require(bytes.len()>=9 && text(bytes[0..5])=="BKV1\n" && text(bytes[bytes.len()-4..bytes.len()])=="END\n")?
+priv fn restore(mut db: Store, input: [u8], now: i64) needs { System } fails { Invalid, Partial } {
+    require(input.len()>=9 && input.len()<=50331648)?
+    let end=input.len()
+    if text(input[0..5])=="BKV2\n" {
+        require(end>=13)?
+        end-=4
+        let actual=System.crc(0,input[0..end],end.to_u32()).to_u32()
+        let expected=0u32
+        for j in 0..4u64 { expected=(expected<<8)|input[end+3-j].to_u32() }
+        require(actual==expected)?
+    } else { require(text(input[0..5])=="BKV1\n")? }
+    let bytes=input[0..end]
+    require(text(bytes[bytes.len()-4..bytes.len()])=="END\n")?
     let at=5u64
     while at<bytes.len()-4 {
         let f=parse(bytes,at)?
@@ -40,6 +53,6 @@ priv fn restore(mut db: Store, bytes: [u8], now: i64) fails { Invalid, Partial }
 
 test "a corrupt snapshot is rejected" {
     let db=empty("")
-    let ok=try { restore(mut db,b"BKV1\nbadEND\n",0)?;true } catch { Invalid {} => false, Partial {} => false }
+    let ok=provide { System } { try { restore(mut db,b"BKV1\nbadEND\n",0)?;true } catch { Invalid {} => false, Partial {} => false } }
     assert !ok
 }

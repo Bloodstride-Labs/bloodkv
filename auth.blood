@@ -1,0 +1,30 @@
+namespace bloodkv
+
+// Local password files must be private, regular files. Never place their
+// contents in argv, the snapshot, a reply or a process environment.
+priv fn password(file: str) -> Vec<u8> needs { std.sys.Fs } fails { Invalid } {
+    if file.is_empty() { return [] }
+    let stat=try { std.sys.Fs.lstat(file)? } catch { _ => fail Invalid {} }
+    require(stat.kind is .File && (stat.mode&63)==0 && stat.len>0 && stat.len<=258)?
+    let data=try { std.sys.Fs.read(file)? } catch { _ => fail Invalid {} }
+    let n=data.len()
+    if n>0 && data[n-1]==10 { n-=1 }
+    if n>0 && data[n-1]==13 { n-=1 }
+    require(n>=16 && n<=256)?
+    for i in 0..n { require(data[i]!=10 && data[i]!=13 && data[i]!=0)? }
+    data[0..n].to_vec()
+}
+
+priv fn authenticate(args: Vec<Vec<u8>>,secret: Vec<u8>,mut c: Peer) needs { System } {
+    if secret.is_empty() { c.outbox.push_str("-ERR authentication is not configured\r\n");return }
+    let n=args.len()
+    let format=n==2 || (n==3 && text(args[1])=="default")
+    let value=args[n-1]
+    if format && value.len()==secret.len() && System.compare(value,secret,value.len())==0 {
+        c.authenticated=true
+        c.outbox.push_str("+OK\r\n")
+    } else {
+        c.outbox.push_str("-WRONGPASS invalid username or password\r\n")
+        c.quitting=true
+    }
+}

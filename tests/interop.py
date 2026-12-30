@@ -46,6 +46,9 @@ def running(cwd, reference=False):
 def exercise(db):
     replies = []
     for args in [
+        ("MSET", "batch","left", "batch","right", b"binary\0",b"\xff"),
+        ("MSETNX","batch","x","absent","y"), ("GETDEL","batch"),
+        ("MGET",b"binary\0","batch","absent"), ("DEL",b"binary\0"),
         ("ECHO", b"\xff\0\r\n"), ("GET", "none"), ("SET", b"x\xff", b"\0\xff"),
         ("GET", b"x\xff"), ("SET", "foo", "a", "NX"), ("SET", "foo", "b", "NX"),
         ("SET", "foo", "c", "XX"), ("EXISTS", "foo", "foo", "absent"),
