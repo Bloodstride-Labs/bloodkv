@@ -184,7 +184,9 @@ priv fn request_votes(mut q: Quorum, preview: bool) -> bool needs { System,std.s
     let m=Packet { op,from:q.disk.node,term,prev:q.disk.last,prior:term_at(q,q.disk.last)? }
     let before=q.disk.term
     for to in 1..4u64 {
-        if to==q.disk.node { continue }
+        // A failed pre-vote is not a vote. Respect the same bounded
+        // backoff for unreachable peers during the rest of the election.
+        if to==q.disk.node || q.retry[to]>std.sys.Clock.now() { continue }
         let answer=contact(mut q,to,m)?
         if q.disk.term!=before { return false }
         if answer.ok { return true }

@@ -21,7 +21,7 @@ Each voter stores an atomic checkpoint and a chained, length-delimited write-ahe
 
 The commit index in memory can be ahead of its persisted watermark. This index is recorded with the next append, on an idle leader heartbeat, or in a state checkpoint. A successful mutation never waits for a future flush of its **data**. On recovery, a voter applies only the confirmed prefix. A newly elected leader commits a current-term barrier before serving reads. A missing reply still leaves an ambiguous result.
 
-Up to eight small, complete requests received from separate clients in the same poll cycle may share one log entry. Each observes earlier operations in that group. A changed key is recorded once with its final state. Replies stay buffered until consensus. No artificial batching delay is used. Cluster GET still requests a fresh confirmation from a second voter. See the [replicated measurements](benchmarks/DURABLE.md).
+Up to eight small, complete requests received from separate clients in the same poll cycle may share one log entry. Each observes earlier operations in that group. A changed key is recorded once with its final state. Replies stay buffered until consensus. No artificial batching delay is used. Cluster GET needs fresh evidence from a second voter. The 0.8.0 local path can inspect a live published lock for this check. See the [replicated measurements](benchmarks/DURABLE.md).
 
 ## Run three local voters
 
@@ -77,7 +77,7 @@ Stop the process reported as master. Keep the other two running. After the elect
 - The client probes for a current leader using verified TLS. Discovery probes retry for up to 12 seconds on a monotonic clock. An in-flight TLS or socket timeout can add to that interval. It sends the requested command once. It never replays a mutation after a lost response.
 - A direct connection to a follower returns MOVED for data access if the leader is known. An election or loss of quorum can return CLUSTERDOWN. An ambiguous post-append failure returns TRYAGAIN or a disconnect. Reconcile application state before retrying a non-idempotent write such as INCR.
 - Direct INFO replication returns local role, leader ID, term, committed index, last log index and snapshot index. A role observation may be stale. PING is a liveness check. Neither assertion guarantees an active voting majority.
-- Cluster reads ask a fresh majority for confirmation. Leaders do not rely on an unexpired local-clock lease. Uncommitted changes are discarded from the serving state on acknowledgement failure. A later legitimate leader may still commit the entry, so an unknown result is not a rollback guarantee.
+- Cluster reads require a fresh observation of a majority. Leaders do not rely on an unexpired local-clock lease. Uncommitted changes are discarded from the serving state on acknowledgement failure. A later legitimate leader may still commit the entry, so an unknown result is not a rollback guarantee.
 - Votes and terms are durable before a positive reply. The commit watermark is checkpointed as described above. Elections include a pre-vote and a current-term barrier entry. The leader periodically confirms authority, and an unavailable member does not count toward quorum. The election timeout is randomized from 2.4 to 4 seconds. Discovery, disk flush and network delays can make observed failover longer.
 - Committed effects contain final values and absolute expiry deadlines. Keep member clocks synchronized. Cluster mutation requests are limited to 256 KiB. The standalone payload budget and key count limit still apply. The cluster manages its own log and checkpoints. Do not pass --appendonly, --snapshot, --replica-of or --allow-replication in this mode.
 - A checkpoint is published after 256 committed entries. A lagging voter can install an image in bounded chunks, then resume normal replication. Reads and writes can pause during catch-up. The current implementation uses blocking peer calls with short timeouts and is intended for private, low-latency networks.
@@ -106,21 +106,39 @@ sudo unshare -n /usr/bin/python3 tests/partition.py
 
 [Cluster transitions](quorum.blood) · [Peer protocol](quorum_rpc.blood) · [Durable state](quorum_log.blood) · [Voter log](quorum_wal.blood) · [Group commit](group_commit.blood) · [Checkpoints](quorum_snapshot.blood) · [Client routing](cluster_client.blood)
 
-## Read latency in 0.7.0
+## Read confirmation in 0.8.0
 
-Start voters with the normal command. The default now adapts to recent read activity. You can still request the 0.6.0 blocking behavior with `--read-spin-us 0`, or specify 1 through 500 microseconds for a fixed active polling window. These are server options only. Use the same configuration on all voters so the behavior is predictable after failover. There is no voter format change since 0.5.0.
+Use `--peer-tcp` on every server to force the conventional TCP/TLS peer path. Client connections still use the configured TCP endpoint and TLS. When the membership contains any address other than exactly 127.0.0.1, the entire group uses the TCP peer path. This is the relevant path for separate machines. Read the [measurements and transport controls](benchmarks/LOCAL.md) before choosing a deployment.
 
-The leader sends an authenticated, empty AppendEntries request after it has a complete client GET. The fast path reuses the encoding of a matching term, leader and committed log prefix. The follower compares the entire request including its credentials, verifies its current state and replies over TLS. Changes in term or index, split frames and interrupted connections take the general protocol path or fail closed. No vote is reused across independent reads. There is no clock-based read lease.
+### Same-host behavior
 
-The default returns to a blocking wait after an idle gap. Reads or eligible peer confirmations up to 1 ms apart activate bounded polling. The last spacing selects a window from 150 to 450 µs. The leader checks for an incoming vote for up to 200 µs before using its existing bounded TLS read. In an active burst the follower starts with an interruptible wait of 48 or 65 µs, included in the window. These are scheduling targets, not latency guarantees. Polling always includes the entire descriptor set. A follower can use an interruptible [ppoll](https://man7.org/linux/man-pages/man2/poll.2.html) wait before actively polling. [PR_SET_TIMERSLACK](https://man7.org/linux/man-pages/man2/PR_SET_TIMERSLACK.2const.html) sets timer slack for the cluster server thread. If this operation fails, the default falls back to blocking. It does not change the host timer configuration. Scheduling parameters are independent of the quorum checks, election deadline and socket timeout.
+The default enables a local peer path only for an all-loopback roster on supported Linux storage. Each process has a private store. Peers connect over a Linux abstract Unix socket in their network namespace. Both ends check the effective UID and use the same TLS verification, membership and Raft credentials as on TCP. The auxiliary endpoint accepts only peer requests. If opening the local connection fails, the server attempts TCP. A TLS failure after connecting fails the RPC.
 
-A busy reader can use more CPU than blocking mode. Review [the comparison](benchmarks/ADAPTIVE.md) before selecting a mode on a shared server. The [earlier fixed-window test](benchmarks/READS.md) documents the original setting.
+For an eligible read the leader can independently inspect the second voter's current state in the same kernel. This removes one round trip on a stable local prefix. It does not give a reader a time-based lease. Every independent request or ready group requires a fresh observation after admission.
+
+1. Before admitting local observations the leader must have a current-term committed and applied log with no pending flush. An authenticated empty append on the same connection must have confirmed the matching term and index.
+2. A follower can publish only when it has applied the complete committed prefix, the last log term is current, there is no pending flush or snapshot reception, and a matching probe has established the leader. The publication is a Linux POSIX write lock on its private quorum/lock inode. The range encodes the term, leader, log index and voter identity. It is independent of the existing store ownership flock.
+3. The follower withdraws that publication before dispatching any event or starting an election. Withdrawal failure stops the event loop. The kernel also drops process-associated locks on process exit. A voter cannot grant a new vote or modify its log while advertising the previous state.
+4. The leader checks the peer process state and socket, then issues a new F_GETLK on the peer's inode. Only a conflicting write lock from that specific connection's kernel-reported PID, with the exact expected range, counts. This query is the point at which the read observes the voter. The leader processes requests on a single thread and serves the already-applied prefix. The lock's contents can change after the observation. No positive result is retained for a later read.
+5. When the observation is unavailable or fails any check the leader uses its ordinary authenticated read protocol. A socket or peer failure does not count as a confirmation. If there is no majority, the request fails.
+
+The local optimization requires Linux x86-64, an accessible peer process in /proc, and local ext-family, XFS, Btrfs or tmpfs storage. A tmpfs test verifies behavior only while that filesystem exists. Never use it as durable production storage. Overlay, restricted process visibility, different users or independent PID namespaces may prevent the local check. The Linux abstract socket name is scoped to the network namespace. Use `--peer-tcp` when network policy must mediate every peer packet. Protect all voters and stores under the same trust boundary. Other same-user processes are not treated as hostile.
+
+The leader's `INFO replication` field `local_read_checks` counts successful local observations. A read group can share one observation. A steady local workload should increase the counter. An explicit TCP run should report zero. See [peer transport tests](tests/peer_transport.py), [the kernel check](local_read.blood), [Linux record locking](https://man7.org/linux/man-pages/man2/fcntl_locking.2.html) and [Unix socket credentials](https://man7.org/linux/man-pages/man7/unix.7.html).
+
+### Polling and compatibility
+
+The earlier [adaptive read policy](benchmarks/ADAPTIVE.md) remains available for packet-based confirmations. By default the local kernel path returns to blocking readiness after a successful observation. With `--read-spin-us 0` the server uses the blocking RPC path. Values from 1 to 500 request fixed polling and also use an RPC. The selection applies to each individual server. Use matching flags on every voter. Existing 0.5.x and 0.7.0 voter files keep their formats. Stop and back up all voters before testing an upgrade. Never launch a second group from copied stores while the original is live.
+
+This optimization is experimental. It assumes trusted voters, a single coherent kernel for any participating local pair, private local inodes, valid Linux process metadata and no replacement of active store files. The separate-host mode does not infer anything from another machine's lock files. Neither mode has had an independent consensus review.
 
 ## Recovery and read checks
 
 Run these only in a disposable Linux test environment with the server built, Python redis, OpenSSL, iproute2 and strace available.
 
 ~~~sh
+TMPDIR=/dev/shm python3 tests/peer_transport.py
+EPOCHS=4 python3 tests/live_reads.py
 python3 tests/read_index.py
 python3 tests/read_history.py --rounds 4 --count 256
 python3 tests/disk_boundaries.py
@@ -128,6 +146,7 @@ sudo unshare -n python3 tests/partition.py --hold 60
 ~~~
 
 - [Read index](tests/read_index.py) uses each scheduling mode, suspends both followers and checks the former leader after a replacement commits a new value.
+- [Continuous reads](tests/live_reads.py) requires a supported local filesystem. Three clients repeatedly read while a writer pauses the leader, waits for election and advances a monotone value on the replacement. The check rejects any value below the latest acknowledgement known at invocation or below that client's prior successful value. Failures during failover are counted separately.
 - [Read history](tests/read_history.py) orders completed operations on one non-expiring counter. It checks every pair of nonoverlapping intervals against the observed increment numbers and rejects a deliberately stale history. Leader changes occur between batches. Unknown outcomes after an in-flight failure require separate reconciliation.
 - [Storage boundaries](tests/disk_boundaries.py) discovers the actual file writes, syncs and renames on a disposable snapshot, append or rewrite. It repeats each case with an I/O error and a process kill, then reopens twice. This does not simulate a faulty controller or loss of the host page cache.
 - [Partitions](tests/partition.py) disconnects a leader in a new, empty Linux network namespace. It then blocks one direction of peer traffic at a time while keeping direct clients connected. The hold value is in seconds for each one-way outage.

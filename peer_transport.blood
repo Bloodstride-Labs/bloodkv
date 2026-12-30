@@ -1,0 +1,67 @@
+namespace bloodkv
+
+// Abstract Unix addresses have no on-disk pathname. Peers must have the
+// same effective UID and still pass all TLS and Raft credential checks.
+priv fn peer_address(port: u64) -> Vec<u8> {
+    let name=std.bytes.Bytes.new()
+    name.push_byte(1)
+    name.push_byte(0)
+    name.push_byte(0)
+    name.push_str("bloodkv-v1-$port")
+    name.view_of().to_vec()
+}
+
+priv fn same_user(fd: i32) -> bool needs { System } {
+    let credentials=Vec.filled<u32>(3,0)
+    let size=Vec.filled<u32>(1,12)
+    System.get_option(fd,1,17,mut credentials,mut size)==0 &&
+        size[0]==12 && credentials[1]==System.user()
+}
+
+priv fn peer_listener(port: u64) -> i32 needs { System } {
+    let fd=System.socket(1,0x80801,0)
+    if fd<0 { return -1 }
+    let addr=peer_address(port)
+    if System.bind(fd,addr,addr.len().to_u32())!=0 || System.listen(fd,8)!=0 {
+        let _=System.close(fd)
+        return -1
+    }
+    fd
+}
+
+priv fn peer_connect(endpoint: Member) -> i32 needs { System } fails { Invalid } {
+    let addr=peer_address(endpoint.port)
+    let fd=System.socket(1,0x80001,0)
+    require(fd>=0)?
+    errdefer { let _=System.close(fd) }
+    let timeout: Vec<i32> = [0,0,500000,0]
+    require(System.option(fd,1,20,timeout,16)==0 && System.option(fd,1,21,timeout,16)==0)?
+    require(System.connect(fd,addr,addr.len().to_u32())==0 && same_user(fd))?
+    fd
+}
+
+priv fn peer_channel(endpoint: Member,ctx: u64,fd: i32) -> Stream needs { System } fails { Invalid } {
+    errdefer { let _=System.close(fd) }
+    let ssl=channel(ctx,fd)?
+    require(ssl!=0)?
+    errdefer System.free_tls(ssl)
+    System.clear_errors()
+    require(System.hostname(ssl,z(endpoint.name))==1 && System.tls_connect(ssl)==1 && System.identity(ssl)==0)?
+    Stream { fd,tls:ssl }
+}
+
+priv fn peer_dial(endpoint: Member,ctx: u64,local: bool) -> Stream needs { System } fails { Invalid } {
+    if !local { return peer_tcp(endpoint,ctx)? }
+    // Fall back only if local connection setup is unavailable. A slow
+    // or rejected TLS handshake must never receive a second timeout.
+    let fd=peer_connect(endpoint) ?? -1
+    if fd<0 { return peer_tcp(endpoint,ctx)? }
+    peer_channel(endpoint,ctx,fd)?
+}
+
+priv fn peer_tcp(endpoint: Member,ctx: u64) -> Stream needs { System } fails { Invalid } {
+    let stream=dial(endpoint.port,ipv4(endpoint.host)?,ctx,endpoint.name,500)?
+    errdefer disconnect(stream)
+    require(System.option(stream.fd,6,1,[1],4)==0)?
+    stream
+}

@@ -41,6 +41,10 @@ extern service System {
     fn signal_fd(fd: i32, @ptr mask: [u64], flags: i32) -> i32 = "signalfd"
     fn crc(seed: u64, @ptr input: [u8], n: u32) -> u64 = "crc32"
     fn compare(@ptr a: [u8], @ptr b: [u8], n: u64) -> i32 = "CRYPTO_memcmp"
+    fn record_lock(fd: i32, op: i32, @ptr mut record: [u64]) -> i32 = "fcntl"
+    fn filesystem(fd: i32, @ptr mut info: [u64]) -> i32 = "fstatfs"
+    fn user() -> u32 = "geteuid"
+    fn get_option(fd: i32, level: i32, name: i32, @ptr mut out: [u32], @ptr mut size: [u32]) -> i32 = "getsockopt"
     fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
     fn bind(fd: i32, @ptr addr: [u8], size: u32) -> i32 = "bind"
     fn listen(fd: i32, backlog: i32) -> i32 = "listen"
@@ -51,6 +55,9 @@ extern service System {
     fn write(fd: i32, @ptr buf: [u8], n: u64) -> i64 = "write"
     fn close(fd: i32) -> i32 = "close"
     fn timed_poll(@ptr mut events: [i32], n: u64, @ptr timeout: [i64], mask: u64) -> i32 = "ppoll"
+    fn notify_set(flags: i32) -> i32 = "epoll_create1"
+    fn notify_change(set: i32,op: i32,fd: i32,@ptr event: [i32]) -> i32 = "epoll_ctl"
+    fn notify_wait(set: i32,@ptr mut events: [i32],max: i32,timeout: i32) -> i32 = "epoll_wait"
     fn poll(@ptr mut events: [i32], n: u64, ms: i32) -> i32 = "poll"
     fn lock(fd: i32, op: i32) -> i32 = "flock"
     fn open(@ptr path: [u8], flags: i32, mode: u32) -> i32 = "open"
@@ -61,7 +68,7 @@ extern service System {
 // Queued bytes across clients are separate from the key payload limit.
 // Buffers larger than 64 KiB are released after drain.
 pub const QUEUE_LIMIT: u64 = 16777216
-struct Peer { fd: i32, tls: u64, ready: bool, want: i32, inbox: std.bytes.Bytes, outbox: std.bytes.Bytes, quitting: bool, authenticated: bool, last: u64 }
+struct Peer { fd: i32, tls: u64, ready: bool, want: i32, inbox: std.bytes.Bytes, outbox: std.bytes.Bytes, quitting: bool, authenticated: bool, last: u64, raft_only: bool = false, armed: i32 = 0 }
 
 priv fn z(s: str) -> Vec<u8> { let v=std.bytes.of_str(s);v.push(0);v }
 priv fn address(host: u32, port: u64) -> Vec<u8> {
@@ -104,6 +111,7 @@ priv fn consume(mut db: Store,mut c: Peer,secret: Vec<u8>,mut j: Journal,config:
             peer_frame(mut db,mut j.quorum,f.args,mut c)?
             break
         }
+        if c.raft_only { c.quitting=true;break }
         if f.args.len()==1 && text(f.args[0]).upper()=="QUIT" {
             c.outbox.push_str("+OK\r\n")
             c.quitting=true
@@ -210,31 +218,55 @@ priv fn serve(mut db: Store,config: Options,secret: Vec<u8>,interval: u64,mut j:
     let upstream=replicate(config.replication,secret,j)?
     defer { if upstream>=0 { let _=System.close(upstream) } }
     let clients=Vec.new<Peer>()
-    let events=Vec.filled<i32>(132,0)
+    let auxiliary=if j.quorum.local { peer_listener(port) } else { -1i32 }
+    defer { if auxiliary>=0 { let _=System.close(auxiliary) } }
+    let queue=if j.quorum.local { open_events(listener,auxiliary) } else { -1i32 }
+    defer { if queue>=0 { let _=System.close(queue) } }
+    let batch=Vec.filled<i32>(204,0)
+    let events=Vec.filled<i32>(136,0)
     events[0]=listener
     events[1]=1
     let buf=Vec.filled<u8>(16384,0)
     let pending=0u64
     loop {
+        if j.quorum.local { publish_read_state(mut j.quorum)? }
         // Linux pollfd packs one fd and two 16-bit events fields.
         let count=clients.len()
         for i in 0..count {
             events[2+2*i]=clients[i].fd
             events[3+2*i]=clients[i].want
+            if queue>=0 && clients[i].armed!=clients[i].want {
+                let op=if clients[i].armed==0 { 1i32 } else { 3i32 }
+                let fd=clients[i].fd
+                require(System.notify_change(queue,op,fd,[clients[i].want,fd,0])==0)?
+                clients[i].armed=clients[i].want
+            }
         }
         let total=count+1
         if upstream>=0 { events[total*2]=upstream;events[total*2+1]=1;total+=1 }
         if stop>=0 { events[total*2]=stop;events[total*2+1]=1;total+=1 }
+        if auxiliary>=0 { events[total*2]=auxiliary;events[total*2+1]=1;total+=1 }
         let cluster=j.quorum.disk.node>0
+        events[1]=1
         let ready=0i32
         if cluster && j.quorum.hot {
             ready=poll_burst(mut j.quorum,mut events,total)
             j.quorum.hot=false
         }
-        if ready==0 { ready=System.poll(mut events,total,if cluster { 40 } else { 1000 }) }
+        if ready==0 && queue>=0 { ready=wait_events(queue,mut batch,mut events,total) }
+        else if ready==0 { ready=System.poll(mut events,total,if cluster { 40 } else { 1000 }) }
+        // Linux can interrupt epoll_wait on a stop/resume even without
+        // a signal handler. Recheck every descriptor, then run the normal
+        // timer and withdrawal path without extending the election deadline.
+        if ready<0 && cluster { ready=System.poll(mut events,total,0) }
         require(ready>=0)?
         let tick=std.sys.Clock.now()
         if cluster {
+            // No Raft or client transition may run while we advertise a
+            // confirmation to a local peer. On failure leave the loop.
+            if j.quorum.advertised && (ready>0 || tick>=j.quorum.election) {
+                withdraw_read_state(mut j.quorum)?
+            }
             tick_quorum(mut db,mut j.quorum,tick)?
             j.quorum.grouping=ready>1
         }
@@ -252,14 +284,18 @@ priv fn serve(mut db: Store,config: Options,secret: Vec<u8>,interval: u64,mut j:
                 scheduled=std.sys.Clock.now()+period
             }
         }
-        if events[1]>>16!=0 {
-            let fd=System.accept(listener,0,0,0x80800)
+        for side in 0..2u64 {
+            let raft_only=side==1
+            if raft_only && auxiliary<0 { continue }
+            let flags=if raft_only { events[total*2-1] } else { events[1] }
+            if flags>>16==0 { continue }
+            let fd=System.accept(if raft_only { auxiliary } else { listener },0,0,0x80800)
             if fd>=0 {
-                if clients.len()>=64 { let _=System.close(fd) }
+                if clients.len()>=64 || (raft_only && !same_user(fd)) { let _=System.close(fd) }
                 else {
-                    let _=System.option(fd,6,1,[1],4)
+                    if !raft_only { let _=System.option(fd,6,1,[1],4) }
                     let tls=try { channel(ctx,fd)? } catch { Invalid {} => { let _=System.close(fd);continue } }
-                    clients.push(Peer { fd,tls,ready:tls==0,want:1,inbox:std.bytes.Bytes.new(),outbox:std.bytes.Bytes.new(),quitting:false,authenticated:secret.is_empty(),last:tick })
+                    clients.push(Peer { fd,tls,raft_only,ready:tls==0,want:1,inbox:std.bytes.Bytes.new(),outbox:std.bytes.Bytes.new(),quitting:false,authenticated:secret.is_empty(),last:tick })
                 }
             }
         }
@@ -347,8 +383,10 @@ priv fn process_peer(mut db: Store,mut c: Peer,mut j: Journal,mut pending: u64,m
                     let slice=get_key(buf[0..size],0)
                     if slice.begin>0 && slice.end+2==size {
                         if read_quorum(mut j.quorum)? {
-                            j.quorum.hot=true
-                            next=get_value_frame(db,buf[0..size],slice,mut c.outbox,-1)
+                            j.quorum.hot= !j.quorum.confirmed_here
+                            keep=confirmed_get(db,buf[0..size],slice,mut c,stream)
+                            partial=c.outbox.len()>0
+                            next=size
                         } else {
                             c.outbox.push_str("-CLUSTERDOWN no voting majority\r\n")
                             next=size

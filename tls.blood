@@ -30,6 +30,9 @@ priv fn context(config: Transport, server: bool) -> u64 needs { System, std.sys.
     // SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION
     require(System.ctx_control(ctx,123,0x0303,0)==1)?
     if server {
+        // SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER. On WANT_READ/WANT_WRITE a
+        // direct GET copies identical pending bytes into the owning peer.
+        require((System.ctx_control(ctx,33,2,0)&2)==2)?
         require(System.chain(ctx,z(config.cert))==1)?
         require(System.private_key(ctx,z(config.key),1)==1 && System.match_key(ctx)==1)?
     } else {

@@ -63,9 +63,10 @@ priv fn broadcast(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.Clock
     confirmed
 }
 
-// Read-index confirmation only needs one *new* reply from a second voter.
+// Every admitted read requires a new observation from a second voter.
 // Normal heartbeat scheduling still reaches all voters, even under read load.
 priv fn read_quorum(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
+    q.confirmed_here=false
     if q.leader!=q.disk.node { return false }
     if q.disk.committed==q.disk.last && !q.flushing {
         let term=q.disk.term
@@ -75,7 +76,13 @@ priv fn read_quorum(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.Clo
         for to in 1..4u64 {
             if to==q.disk.node || q.next[to]!=last+1 { continue }
             if q.retry[to]>std.sys.Clock.now() { continue }
-            let answer=if q.links[to].fd>=0 && prior==term && q.applied==last {
+            let optimized=q.links[to].fd>=0 && prior==term && q.applied==last
+            if optimized && q.local && q.adaptive && local_confirmation(q,to) {
+                q.confirmed_here=true
+                q.local_checks+=1
+                return true
+            }
+            let answer=if optimized {
                 try { probe_vote(q.links[to],q.probe,vote_window(q))? } catch { Invalid {} => {
                     close_link(mut q,to)
                     q.retry[to]=std.sys.Clock.now()+400000000
@@ -86,7 +93,13 @@ priv fn read_quorum(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.Clo
             }
             if answer.term>q.disk.term { step_down(mut q,answer.term)? }
             if q.leader!=q.disk.node || q.disk.term!=term { return false }
-            if answer.ok && answer.term==term { return true }
+            if answer.ok && answer.term==term {
+                if q.local && optimized && answer.hint==last {
+                    q.observations[to].term=term
+                    q.observations[to].index=last
+                }
+                return true
+            }
         }
     }
     majority(mut q)?

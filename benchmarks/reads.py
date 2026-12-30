@@ -31,13 +31,15 @@ def cpu_ticks(pids):
 
 
 @contextmanager
-def load_target(home, program, is_voter, spin, pin):
+def load_target(home, program, is_voter, spin, pin, tcp=False):
     launch = voters if is_voter else reference
     options = (
         {"server_args": ("--read-spin-us", str(spin))}
         if spin is not None and is_voter
         else {}
     )
+    if tcp:
+        options["server_args"] = ("--peer-tcp",)
     with launch(home, program, **options) as (primary, followers, group):
         if is_voter:
             pids = [
@@ -83,6 +85,9 @@ def sample(target, count, pin):
         assert checked(primary, ("GET", k), not is_voter) == v
     if pin:
         os.sched_setaffinity(0, {pin[0]})
+    confirmed = (
+        primary.info("replication").get("local_read_checks", 0) if is_voter else 0
+    )
     ticks = cpu_ticks(pids)
     times = []
     start = time.perf_counter_ns()
@@ -104,7 +109,17 @@ def sample(target, count, pin):
         round(count * 1e9 / elapsed),
         flush=True,
     )
-    return {"ns": times, "elapsed_ns": elapsed, "server_cpu_ns": used_ns}
+    checks = (
+        primary.info("replication").get("local_read_checks", 0) - confirmed
+        if is_voter
+        else 0
+    )
+    return {
+        "ns": times,
+        "elapsed_ns": elapsed,
+        "server_cpu_ns": used_ns,
+        "local_checks": checks,
+    }
 
 
 def main():
@@ -117,6 +132,11 @@ def main():
     ap.add_argument(
         "--previous",
         help="compare the 0.6.0 executable in default and fixed 400 us modes",
+    )
+    ap.add_argument(
+        "--transport-control",
+        action="store_true",
+        help="include the current TCP-only binary as a fifth engine instead of the previous 400 us setting",
     )
     ap.add_argument("--pin", action="store_true")
     ap.add_argument(
@@ -132,13 +152,18 @@ def main():
     if args.count < 16 or args.rounds < 1 or Path(args.out).exists():
         ap.error("use fresh output and positive sizes")
     binaries = {"BloodKV": args.engine, "Redis": args.redis, "Valkey": args.valkey}
+    if args.transport_control and not args.previous:
+        ap.error("--transport-control requires --previous")
     if args.previous:
         if args.spin_us is not None or args.rounds % 10:
             ap.error(
                 "--previous requires default settings and a multiple of ten rounds"
             )
         binaries["BloodKV previous"] = args.previous
-        binaries["BloodKV previous 400"] = args.previous
+        if args.transport_control:
+            binaries["BloodKV TCP"] = args.engine
+        else:
+            binaries["BloodKV previous 400"] = args.previous
     data = {
         "versions": {},
         "rounds": [],
@@ -179,6 +204,7 @@ def main():
                 name.startswith("BloodKV"),
                 400 if name == "BloodKV previous 400" else args.spin_us,
                 pin,
+                tcp=name == "BloodKV TCP",
             )
         )
 
@@ -196,6 +222,13 @@ def main():
                         metrics = sample(target, args.count, pin)
                     finally:
                         os.sched_setaffinity(0, original)
+                if args.transport_control:
+                    if name == "BloodKV" and metrics["local_checks"] == 0:
+                        raise RuntimeError("no local lock confirmations on this host")
+                    if name == "BloodKV TCP" and metrics["local_checks"]:
+                        raise RuntimeError(
+                            "unexpected local confirmation in TCP control"
+                        )
                 data["rounds"].append(dict(round=r + 1, engine=name, **metrics))
     with open(args.out, "x") as f:
         json.dump(data, f, separators=(",", ":"))

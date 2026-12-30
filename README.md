@@ -2,11 +2,13 @@
 
 A key-value server and command-line client written in Blood. Use it to exercise Redis-style string commands, local caching, expiry and counters with an existing RESP2 client.
 
-**Experimental 0.7.0 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+**Experimental 0.8.0 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 ## Cluster performance
 
-[Single-client GET measurements](benchmarks/ADAPTIVE.md) cover both interleaved and fresh clusters. On one four-vCPU WSL2 host, the interleaved median was 124 µs for the default BloodKV 0.7.0 server, 140 µs for Redis and 139 µs for Valkey. BloodKV p95 was higher in that run. With fresh clusters its median and p95 were lower than both references. The three BloodKV processes used 1.49 cores during sustained reads, compared with 1.95 for the previous 400 µs setting and 0.49 for the previous blocking default. A fresh vote is required for each independent read. [Scheduling modes and recovery checks](CLUSTER.md#read-latency-in-070).
+[Single-client GET measurements](benchmarks/LOCAL.md) compare 0.8.0 with Redis 8.12.2, Valkey 9.2.2, the previous build and a TCP-only control. On one WSL2 host, the new default used 71–79% less server CPU per GET than 0.7.0. Its pooled p95, p99 and CPU per GET were lower than both references when switching between running clusters. In a second run starting a new cluster for each block, tail latency was higher than both and Redis used less CPU per GET. The older build also had a lower median.
+
+[How confirmation works](CLUSTER.md#read-confirmation-in-080) explains the limits of the same-host optimization. The leader checks a live, revocable Linux lock held by a second voter for the matching term and applied log prefix. The normal authenticated RPC remains available on a miss. Use `--peer-tcp` on all voters to require peer traffic over TCP. Separate-host clusters use TCP automatically.
 
 In the [three-node TLS comparison](benchmarks/DURABLE.md) with eight clients, BloodKV 0.5.0 handled 679 SETs, 891 increments and 762 eight-key MSETs per second at the median of six rounds. Each successful write required two durable copies. BloodKV led the tested write workloads and eight-client GET. At one client, quorum-confirmed GET took 0.453 ms at the median versus 0.249 ms on Redis and 0.253 ms on Valkey for local primary reads.
 
@@ -28,7 +30,7 @@ Download the bloodkv-linux-amd64 artifact from a successful main run, extract it
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./bloodkv_0.7.0_amd64.deb
+sudo apt install ./bloodkv_0.8.0_amd64.deb
 mkdir -m 700 cache-demo
 cd cache-demo
 bloodkv serve --port 6380 --snapshot cache.bkv

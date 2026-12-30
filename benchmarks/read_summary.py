@@ -26,6 +26,8 @@ def report(path):
                 round(times[math.ceil(len(times) * q) - 1] / 1000, 2)
                 for q in (0.95, 0.99)
             ),
+            "live-lock reads",
+            sum(r.get("local_checks", 0) for r in rounds),
             "ops/s",
             round(median(rates)),
             "cores",
