@@ -191,13 +191,14 @@ def timed(client, is_voter, read, clocks, name, depth, count, r):
     start = time.perf_counter_ns()
     times = [read(i % 16) for i in range(count)]
     elapsed = time.perf_counter_ns() - start
-    cpu = sum(time.clock_gettime_ns(c) - n for c, n in zip(clocks, ticks))
+    process_ns = [time.clock_gettime_ns(c) - n for c, n in zip(clocks, ticks)]
+    cpu = sum(process_ns)
     after = client.info("replication")
     if is_voter:
         assert after["raft_term"] == before["raft_term"] and after["role"] == "master"
         assert after["local_read_checks"] == before["local_read_checks"] == 0
     checks = after.get("rpc_read_checks", 0) - before.get("rpc_read_checks", 0)
-    if name == "BloodKV":
+    if name == "BloodKV" or (name == "Previous" and depth == 1):
         assert count <= checks <= count * depth, (depth, checks, count)
         if depth == 1:
             assert checks == count and after["pipeline_gets"] == before["pipeline_gets"]
@@ -209,6 +210,12 @@ def timed(client, is_voter, read, clocks, name, depth, count, r):
         "times": times,
         "elapsed": elapsed,
         "cpu": cpu,
+        "process_ns": process_ns,
+        "leader_id": before.get("leader_id", 0),
+        "compact": after.get("compact_read_checks", 0)
+        - before.get("compact_read_checks", 0),
+        "probe_bytes": after.get("probe_request_bytes", 0)
+        - before.get("probe_request_bytes", 0),
         "checks": checks,
         "grouped": after.get("pipeline_gets", 0) - before.get("pipeline_gets", 0),
     }

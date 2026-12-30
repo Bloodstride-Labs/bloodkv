@@ -44,6 +44,7 @@ jobs:
           TMPDIR=/dev/shm timeout 150 /usr/bin/python3 tests/peer_transport.py
           timeout 240 /usr/bin/python3 tests/read_index.py
           timeout 120 /usr/bin/python3 tests/tcp_pipeline.py
+          timeout 120 /usr/bin/python3 tests/read_binding.py
           timeout 150 /usr/bin/python3 tests/read_history.py
           timeout 120 /usr/bin/python3 tests/quorum_fault.py
           timeout 150 /usr/bin/python3 tests/voter_wal.py

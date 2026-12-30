@@ -30,15 +30,22 @@ priv fn peer_frame(mut db: Store,mut q: Quorum,args: Vec<Vec<u8>>,mut c: Peer) n
     }
     c.quitting=false
     let reply=peer_request(mut db,mut q,m)?
+    let accepted=false
     if reply.ok && m.op=="append" && m.extra==0 && m.prev==q.disk.committed && m.commit==m.prev &&
         m.prev==q.disk.last && m.term==m.prior {
         prepare_probe(mut q)
+        if m.bytes==std.bytes.of_str("read/1") && !c.authenticated && current_probe(q) &&
+            q.leader==m.from && !q.flushing && q.receiving==0 {
+            c.binding=ReadBinding {leader:m.from,term:m.term,index:m.prev}
+            accepted=true
+        }
     }
-    let ok=if reply.ok { "1" } else { "0" }
+    let ok=if accepted { "R1" } else if reply.ok { "1" } else { "0" }
     request(mut c.outbox,[std.bytes.of_str("${reply.term}"),std.bytes.of_str(ok),std.bytes.of_str("${reply.hint}")])
 }
 
 priv fn close_link(mut q: Quorum, to: u64) needs { System } {
+    q.probe.mode[to]=0
     if q.links[to].fd>=0 {
         close_observation(q.observations[to])
         q.observations[to]=Observation {}
@@ -99,7 +106,7 @@ priv fn cluster_reply(mut db: Store,mut q: Quorum,args: Vec<Vec<u8>>,size: u64,m
     }
     if op=="INFO" && (args.len()==1 || (args.len()==2 && text(args[1]).lower()=="replication")) {
         let role=if q.leader==q.disk.node { "master" } else { "slave" }
-        let state="# Replication\r\nrole:$role\r\ncluster_node:${q.disk.node}\r\nleader_id:${q.leader}\r\nraft_term:${q.disk.term}\r\nlocal_read_checks:${q.local_checks}\r\nrpc_read_checks:${q.rpc_checks}\r\nextended_ack_waits:${q.extended_waits}\r\nexpired_acks:${q.expired_acks}\r\nlast_rpc_voter:${q.last_rpc_voter}\r\npipeline_gets:${q.pipeline_gets}\r\npipeline_groups:${q.pipeline_groups}\r\ncommit_index:${q.disk.committed}\r\nlog_index:${q.disk.last}\r\nsnapshot_index:${q.disk.floor}\r\n"
+        let state="# Replication\r\nrole:$role\r\ncluster_node:${q.disk.node}\r\nleader_id:${q.leader}\r\nraft_term:${q.disk.term}\r\nlocal_read_checks:${q.local_checks}\r\ncompact_read_checks:${q.compact_checks}\r\nprobe_request_bytes:${q.probe_bytes}\r\nrpc_read_checks:${q.rpc_checks}\r\nextended_ack_waits:${q.extended_waits}\r\nexpired_acks:${q.expired_acks}\r\nlast_rpc_voter:${q.last_rpc_voter}\r\npipeline_gets:${q.pipeline_gets}\r\npipeline_groups:${q.pipeline_groups}\r\ncommit_index:${q.disk.committed}\r\nlog_index:${q.disk.last}\r\nsnapshot_index:${q.disk.floor}\r\n"
         if q.leader>0 {
             let addr=q.voters[q.leader-1]
             state.push("master_host:${addr.host}\r\nmaster_port:${addr.port}\r\n")

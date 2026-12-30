@@ -81,8 +81,12 @@ priv fn confirm_prefix(mut q: Quorum,grouped: bool) -> bool needs { System,std.s
                 q.local_checks+=1
                 return true
             }
+            let mode=if !q.local && !grouped && optimized { q.probe.mode[to] } else { 1u8 }
             let answer=if optimized {
-                try { probe_vote(q.links[to],q.probe,if grouped && q.adaptive { 0u64 } else { vote_window(q) },grouped)? } catch { Invalid {} => {
+                let spin=if grouped && q.adaptive { 0u64 } else { vote_window(q) }
+                q.probe_bytes+=if grouped { q.probe.grouped.len() } else if mode==0 { q.probe.offer.len() }
+                    else if mode==2 { q.probe.compact.len() } else { q.probe.frame.len() }
+                try { probe_vote(q.links[to],mut q.probe,spin,grouped,mode,to)? } catch { Invalid {} => {
                     close_link(mut q,to)
                     q.retry[to]=std.sys.Clock.now()+400000000
                     continue
@@ -93,6 +97,7 @@ priv fn confirm_prefix(mut q: Quorum,grouped: bool) -> bool needs { System,std.s
             if answer.term>q.disk.term { step_down(mut q,answer.term)? }
             if q.leader!=q.disk.node || q.disk.term!=term { return false }
             if answer.ok && answer.term==term && answer.hint>=last {
+                if mode==2 { q.compact_checks+=1 }
                 q.last_rpc_voter=to
                 if !q.local { record_latency(mut q,to,std.sys.Clock.now()-start) }
                 if q.local && optimized && answer.hint==last {
