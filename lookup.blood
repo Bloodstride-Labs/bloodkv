@@ -1,0 +1,67 @@
+namespace bloodkv
+
+// Return the byte after a complete two-bulk GET or zero to defer to the
+// general decoder. A view of the key is valid only for this request.
+priv fn get_frame(db: Store, buf: [u8], at: u64, mut out: std.bytes.Bytes, direct: i32) -> u64 needs { std.sys.Clock, System } {
+    if buf.len()-at<18 { return 0 }
+    if buf[at]!=42 || buf[at+1]!=50 || buf[at+2]!=13 || buf[at+3]!=10 { return 0 }
+    if buf[at+4]!=36 || buf[at+5]!=51 || buf[at+6]!=13 || buf[at+7]!=10 { return 0 }
+    if (buf[at+8]|32)!=103 || (buf[at+9]|32)!=101 || (buf[at+10]|32)!=116 { return 0 }
+    if buf[at+11]!=13 || buf[at+12]!=10 || buf[at+13]!=36 { return 0 }
+    let n=0u64
+    let pos=at+14
+    while pos<buf.len() && buf[pos]>=48 && buf[pos]<=57 {
+        if pos>=at+21 { return 0 }
+        n=n*10+(buf[pos]-48).to_u64()
+        pos+=1
+    }
+    if pos==at+14 || n>MAX_VALUE || pos+n+4>buf.len() { return 0 }
+    let begin=pos+2
+    let end=begin+n
+    if buf[pos]!=13 || buf[pos+1]!=10 || buf[end]!=13 || buf[end+1]!=10 { return 0 }
+    // The direct path only claims a whole single frame. A pipeline
+    // goes through consume so its replies remain in request order.
+    if direct>=0 && end+2!=buf.len() { return 0 }
+    if db.data.index_of_slice_opt(buf[begin..end]) is .Some(i) {
+        let entry=db.data.values_view()[i]
+        if entry.expires==0 || entry.expires>now_ms() {
+            let wire=entry.wire.view_of()
+            if direct>=0 && end+2==buf.len() && out.len()==0 {
+                let n=System.write(direct,wire,wire.len())
+                if n>0 {
+                    if n.to_u64()<wire.len() { out.push_bytes(wire[n.to_u64()..wire.len()]) }
+                    return end+2
+                }
+            }
+            out.push_bytes(wire)
+            return end+2
+        }
+    }
+    if direct>=0 && out.len()==0 {
+        let missing=b"$-1\r\n"
+        let n=System.write(direct,missing,5)
+        if n>0 {
+            if n<5 { out.push_bytes(missing[n.to_u64()..5]) }
+            return end+2
+        }
+    }
+    out.push_str("$-1\r\n")
+    end+2
+}
+
+test "GET views accept binary keys and stop at the next frame" {
+    provide { std.sys.Host, System } {
+        let db=empty("")
+        let key: Vec<u8> = [0,255,10]
+        assert put(mut db,key,[49,50],0,0)
+        let frames=std.bytes.Bytes.new()
+        request(mut frames,[std.bytes.of_str("gEt"),key.clone()])
+        let boundary=frames.len()
+        request(mut frames,[std.bytes.of_str("GET"),[]])
+        let out=std.bytes.Bytes.new()
+        for n in 0..boundary { assert get_frame(db,frames.view_range(0,n),0,mut out,-1)==0 }
+        assert get_frame(db,frames.view_of(),0,mut out,-1)==boundary
+        assert get_frame(db,frames.view_of(),boundary,mut out,-1)==frames.len()
+        assert out.to_str()?=="$2\r\n12\r\n$-1\r\n"
+    }
+}

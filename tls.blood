@@ -1,0 +1,109 @@
+namespace bloodkv
+
+// OpenSSL owns the TLS state machine. No plaintext fallback is allowed
+// after selecting a certificate or a CA file.
+struct Transport {
+    cert: str = ""
+    key: str = ""
+    ca: str = ""
+    name: str = "localhost"
+}
+@derive(Copy)
+struct Stream { fd: i32, tls: u64 }
+
+priv fn context(config: Transport, server: bool) -> u64 needs { System, std.sys.Fs } fails { Invalid } {
+    if server {
+        require(config.ca.is_empty())?
+        if config.cert.is_empty() && config.key.is_empty() { return 0 }
+        require(!config.cert.is_empty() && !config.key.is_empty())?
+        let info=try { std.sys.Fs.lstat(config.key)? } catch { _ => fail Invalid {} }
+        require(info.kind is .File && (info.mode&63)==0)?
+    } else {
+        require(config.cert.is_empty() && config.key.is_empty())?
+        if config.ca.is_empty() { return 0 }
+        require(!config.name.is_empty())?
+    }
+    let method=if server { System.server_method() } else { System.client_method() }
+    let ctx=System.new_ctx(method)
+    require(ctx!=0)?
+    errdefer System.free_ctx(ctx)
+    // SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION
+    require(System.ctx_control(ctx,123,0x0303,0)==1)?
+    if server {
+        require(System.chain(ctx,z(config.cert))==1)?
+        require(System.private_key(ctx,z(config.key),1)==1 && System.match_key(ctx)==1)?
+    } else {
+        require(System.verify_locations(ctx,z(config.ca),0)==1)?
+        System.verify(ctx,1,0)
+    }
+    ctx
+}
+
+priv fn channel(ctx: u64, fd: i32) -> u64 needs { System } fails { Invalid } {
+    if ctx==0 { return 0 }
+    let ssl=System.new_tls(ctx)
+    require(ssl!=0)?
+    errdefer System.free_tls(ssl)
+    require(System.transport(ssl,fd)==1)?
+    ssl
+}
+
+priv fn disconnect(stream: Stream) needs { System } {
+    if stream.tls!=0 {
+        let _=System.tls_close(stream.tls)
+        System.free_tls(stream.tls)
+    }
+    let _=System.close(stream.fd)
+}
+
+priv fn outbound(port: u64, host: u32, ctx: u64, name: str) -> Stream needs { System } fails { Invalid } {
+    let fd=System.socket(2,0x80001,0)
+    require(fd>=0)?
+    errdefer { let _=System.close(fd) }
+    let timeout: Vec<i32> = [3,0,0,0]
+    require(System.option(fd,1,20,timeout,16)==0 && System.option(fd,1,21,timeout,16)==0)?
+    require(System.connect(fd,address(host,port),16)==0)?
+    let ssl=channel(ctx,fd)?
+    if ssl!=0 {
+        errdefer System.free_tls(ssl)
+        System.clear_errors()
+        require(System.hostname(ssl,z(name))==1 && System.tls_connect(ssl)==1 && System.identity(ssl)==0)?
+    }
+    Stream { fd,tls:ssl }
+}
+
+priv fn read_stream(stream: Stream, mut buf: [u8]) -> i64 needs { System } {
+    let length=buf.len()
+    if stream.tls==0 { return System.read(stream.fd,mut buf,length) }
+    System.clear_errors()
+    System.tls_read(stream.tls,mut buf,length.to_i32()).to_i64()
+}
+
+priv fn write_stream(stream: Stream, bytes: [u8]) -> i64 needs { System } {
+    if stream.tls==0 { return System.write(stream.fd,bytes,bytes.len()) }
+    System.clear_errors()
+    System.tls_write(stream.tls,bytes,bytes.len().to_i32()).to_i64()
+}
+
+// A TLS read or write may need the opposite readiness event.
+// A WANT result leaves both the input and pending output unchanged.
+priv fn want(ssl: u64, rc: i64) -> i32 needs { System } {
+    if ssl==0 { return 0 }
+    let err=System.tls_get_error(ssl,rc.to_i32())
+    if err==2 { return 1 }
+    if err==3 { return 4 }
+    0
+}
+
+priv fn ipv4(input: str) -> u32 fails { Invalid } {
+    let parts=input.split(".")
+    require(parts.len()==4)?
+    let host=0u32
+    for part in parts {
+        let n=std.text.parse_u64(part) ?? 256
+        require(n<=255 && part=="$n")?
+        host=(host<<8)|n.to_u32()
+    }
+    host
+}
+pub const LOCAL: u32 = 2130706433

@@ -1,8 +1,12 @@
 # BloodKV
 
-A loopback key-value server and command-line client written in Blood. Use it to exercise Redis-style string commands, local caching, expiry and counters with an existing RESP2 client.
+A key-value server and command-line client written in Blood. Use it to exercise Redis-style string commands, local caching, expiry and counters with an existing RESP2 client.
 
-**Experimental 0.2.1 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+**Experimental 0.3.0 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+
+## Unpipelined GET
+
+On a shared WSL2 host, median throughput over 24 rounds was **85,753 GET/s** against **82,572 GET/s** for Valkey 9.2.2 with 20 clients and no pipelining. Both used in-memory operation without TLS or replication. [Results, raw data and limits](benchmarks/README.md).
 
 ## Start a local server
 
@@ -10,7 +14,7 @@ Download the bloodkv-linux-amd64 artifact from a successful main run, extract it
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./bloodkv_0.2.1_amd64.deb
+sudo apt install ./bloodkv_0.3.0_amd64.deb
 mkdir -m 700 cache-demo
 cd cache-demo
 bloodkv serve --port 6380 --snapshot cache.bkv
@@ -67,6 +71,63 @@ Use LASTSAVE to get the Unix timestamp of the most recent successful save in thi
 
 The timer skips clean intervals. A failed checkpoint logs a warning, keeps the data dirty and retries at a later interval. In scheduled mode SIGTERM and Ctrl+C trigger one last checkpoint if needed. A failed final write returns exit status 1. SIGKILL, a machine crash or lost storage can still cost changes since the last successful save. This remains a cache with periodic snapshots.
 
+## Append-only storage
+
+Choose a new file inside a private directory on a local filesystem. The journal and snapshot modes are mutually exclusive. The default remains memory only.
+
+~~~sh
+bloodkv serve --appendonly changes.aof --password-file password
+~~~
+
+A single mutation produces one checksummed record of the affected keys, resulting values and absolute deadlines. A batch stays one record. Before sending a success reply, the server writes the record and calls fsync. A storage error stops the server before it acknowledges the affected request. A lost reply can still mean a committed write. Reconcile before retrying a non-idempotent operation like INCR.
+
+Run `bloodkv-cli --password-file password AOFINFO` for the generation and byte count. Use REWRITEAOF for a manual compact rewrite. The server automatically rewrites before a record would exceed the 96 MiB journal cap. Rewrites and sync calls can pause request handling. Budget additional memory and disk for the old and replacement data. The [journal format](journal.blood) is specific to BloodKV.
+
+### Recover an interrupted append
+
+1. Stop the service and back up its directory. Keep the backup private.
+2. If startup rejects a torn final record, run `bloodkv recover-aof changes.aof recovered.aof` from the store directory. The output must be a fresh filename.
+3. Start an isolated instance with the new log. Check its data and deadlines against the last confirmed application state before switching clients.
+
+The tool preserves the source, validates the complete checksummed prefix and discards only an incomplete tail. It refuses complete records with a checksum mismatch. It cannot repair arbitrary corruption or prove that the source has not been modified.
+
+## TLS and replication
+
+Both the CLI and server use the system OpenSSL library with TLS 1.2 or later. The server uses one protocol per listener. A plaintext connection cannot be upgraded on a TLS listener. Use a trusted certificate chain and keep its PEM private key owner-only.
+
+The following development example uses two loopback ports. In a fresh private directory, create a temporary localhost certificate and a shared test credential. Keep the files outside the repository.
+
+~~~sh
+umask 077
+openssl rand -hex 32 > password
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+  -addext subjectAltName=DNS:localhost -keyout local.key -out local.crt
+bloodkv serve -p 6380 --appendonly primary.aof --allow-replication \
+  --tls-cert local.crt --tls-key local.key --password-file password
+~~~
+
+Start the read-only replica from another terminal in the same private test directory.
+
+~~~sh
+bloodkv serve -p 6381 --appendonly replica.aof --replica-of 127.0.0.1:6380 \
+  --upstream-ca local.crt --upstream-name localhost \
+  --tls-cert local.crt --tls-key local.key --password-file password
+~~~
+
+Use a third terminal to write, check progress and read a value.
+
+~~~sh
+bloodkv-cli -p 6380 --tls-ca local.crt --tls-name localhost --password-file password SET demo ready
+bloodkv-cli -p 6381 --tls-ca local.crt --tls-name localhost --password-file password INFO replication
+bloodkv-cli -p 6381 --tls-ca local.crt --tls-name localhost --password-file password GET demo
+~~~
+
+Reads are eventually consistent. Wait for the link to be up and the replica offset to catch up before expecting the new value. A new replica returns LOADING until the first validated synchronization. If a later connection fails, it continues serving its last applied state and reports a down link. PING indicates liveness only.
+
+The [replica receiver](replica.blood) pulls complete journal suffixes over authenticated TLS, retries after disconnect, and performs a full replacement on generation changes. Primary acknowledgement does not wait for a replica. There is no automatic promotion, synchronous quorum, conflict resolution or Redis PSYNC interoperability. Keep the replica log and its .source marker together. An existing independent journal cannot be used as a replica target. Use separate identities, directories and certificates for separate hosts.
+
+For a private IPv4 network, --bind accepts a specific server address and --host selects a CLI destination. Outside the default 127.0.0.1 address, the server requires both a certificate and a password file. Use --tls-name and --upstream-name for the DNS identity on the certificate. Do not expose the service publicly. Read [SECURITY.md](SECURITY.md) before enabling remote traffic.
+
 ## Command support
 
 | Use | Commands |
@@ -74,15 +135,16 @@ The timer skips clean intervals. A failed checkpoint logs a warning, keeps the d
 | Connection | PING, ECHO, QUIT, SELECT 0, AUTH |
 | String values | GET, GETDEL, MGET, MSET, MSETNX, SET with EX or PX and NX or XX |
 | Key management | EXISTS, DEL, DBSIZE |
-| Integers | INCR, DECR, INCRBY with signed 64-bit bounds |
+| Integers | INCR, DECR, INCRBY, DECRBY with signed 64-bit bounds |
 | Expiry | EXPIRE, PEXPIRE, PERSIST, TTL, PTTL |
-| Persistence | SAVE, LASTSAVE, optional scheduled and shutdown checkpoints |
+| Persistence | SAVE, LASTSAVE, optional scheduled and shutdown checkpoints, AOFINFO, REWRITEAOF |
+| Replication | INFO replication, read-only follow mode |
 
 [RESP2](https://redis.io/docs/latest/develop/reference/protocol-spec/) arrays of bulk strings support binary values, split frames and pipelining. Use a RESP2 client and disable transaction wrapping on pipelines. The CLI accepts shell arguments and prints raw values separated by newlines. It displays missing keys as (nil). It can also query a compatible local Redis endpoint with -p PORT.
 
 The server accepts up to 64 simultaneous connections with a five-minute idle timeout. One frame may contain 128 arguments and up to 1 MiB. Keys are at most 64 KiB and values at most 512 KiB. The 32 MiB payload budget and 100,000-key cap exclude allocator overhead and socket buffers. The event loop limits retained queued input and output to 16 MiB across all clients. It may close connections on overload. Allocations while processing a request, kernel buffers and snapshots require extra memory. A lost reply does not imply a write failed. Expiry is checked on reads and swept on capacity pressure, DBSIZE and SAVE. A snapshot pauses the single event loop while writing.
 
-No RESP3, TLS, replication, transactions, eviction policies, Pub/Sub, scripting, collections or Redis RDB support. Use only for trusted local workloads. BloodKV is independent of Redis.
+No RESP3, Redis replication protocol, transactions, eviction policies, Pub/Sub, scripting, collections or Redis RDB support. Use only in a trusted private environment. BloodKV is independent of Redis.
 
 ## Build and verify
 
@@ -95,6 +157,9 @@ sh scripts/build.sh
 /usr/bin/python3 tests/recovery.py
 /usr/bin/python3 tests/pressure.py
 /usr/bin/python3 tests/checkpoints.py
+/usr/bin/python3 tests/tls.py
+/usr/bin/python3 tests/aof.py
+/usr/bin/python3 tests/replication.py
 bash tests/load.sh
 sh scripts/package.sh
 ~~~

@@ -10,7 +10,7 @@ priv fn save(db: Store) -> bool needs { std.sys.Fs, System } {
     for key in db.data.keys() {
         let item=get_value(db,key)
         let expiry=std.bytes.of_str("${item.expires}")
-        request(mut out,[key.clone(),item.bytes.clone(),expiry])
+        request(mut out,[key.clone(),payload(item),expiry])
     }
     out.push_str("END\n")
     let checksum=System.crc(0,out.view_of(),out.len().to_u32())

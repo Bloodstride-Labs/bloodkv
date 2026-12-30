@@ -11,3 +11,15 @@
 
 __pycache__/
 *.pyc
+
+# Local TLS, authentication and persistence files
+password
+*.key
+*.pem
+*.crt
+*.bkv
+*.aof
+*.lock
+*.rewrite
+*.source
+*.pending

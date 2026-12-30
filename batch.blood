@@ -8,7 +8,7 @@ priv fn fits(db: Store, args: Vec<Vec<u8>>, final: Map<Vec<u8>,u64>) -> bool {
     for k in final.keys() {
         let index=final.get(k) ?? 0
         if db.data.index_of_opt(k) is .Some(idx) {
-            total-=db.data.values_view()[idx].bytes.len()
+            total-=db.data.values_view()[idx].length
         } else {
             total+=k.len()
             count+=1
@@ -44,7 +44,7 @@ priv fn batch(mut db: Store, args: Vec<Vec<u8>>, now: i64, conditional: bool, mu
     for key in keys {
         let pos=final.get(key) ?? 0
         db.used+=key.len()+args[pos].len()
-        db.data.insert(key.clone(),Value { bytes:args[pos].clone(),expires:0 })
+        db.data.insert(key.clone(),packed(args[pos],0))
     }
     if conditional { integer(mut out,1) } else { out.push_str("+OK\r\n") }
 }
@@ -55,7 +55,7 @@ test "last duplicate wins without double charging payload" {
     let args: Vec<Vec<u8>> = [std.bytes.of_str("MSET"),k.clone(),[1,2,3],k.clone(),[0]]
     let out=std.bytes.Bytes.new()
     batch(mut db,args,100,false,mut out)?
-    assert db.used==2 && get_value(db,k).bytes[0]==0
+    assert db.used==2 && payload(get_value(db,k))[0]==0
     let before=db.used
     batch(mut db,args,100,true,mut out)?
     assert db.used==before && out.to_str()?=="+OK\r\n:0\r\n"

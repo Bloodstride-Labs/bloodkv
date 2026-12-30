@@ -17,7 +17,7 @@ jobs:
       - name: Install validation tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y clang lld libssl-dev zlib1g-dev redis-tools redis-server python3-redis
+          sudo apt-get install -y clang lld openssl libssl-dev zlib1g-dev redis-tools redis-server python3-redis
           sh scripts/compiler.sh "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - name: Build and test Blood
@@ -29,6 +29,12 @@ jobs:
           timeout 120 /usr/bin/python3 tests/recovery.py
           timeout 120 /usr/bin/python3 tests/pressure.py
           timeout 90 /usr/bin/python3 tests/checkpoints.py
+      - name: Verify TLS authentication and binary transfers
+        run: timeout 90 /usr/bin/python3 tests/tls.py
+      - name: Check journal recovery and authenticated replica catch-up
+        run: |
+          timeout 120 /usr/bin/python3 tests/aof.py
+          timeout 120 /usr/bin/python3 tests/replication.py
       - name: Check disk exhaustion and permission loss on private tmpfs
         run: sudo timeout -k 5 60 bash tests/storage.sh
       - name: Load test and verify the final counter

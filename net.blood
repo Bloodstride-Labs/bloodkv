@@ -1,6 +1,39 @@
 namespace bloodkv
 
 extern service System {
+    fn pair(domain: i32, kind: i32, protocol: i32, @ptr mut fds: [i32]) -> i32 = "socketpair"
+    fn pid() -> i32 = "getpid"
+    fn parent() -> i32 = "getppid"
+    fn fork() -> i32 = "fork"
+    fn halt(code: i32) = "_exit"
+    fn pause_us(us: u32) -> i32 = "usleep"
+    fn prctl(op: i32, arg: u64, a: u64, b: u64, c: u64) -> i32 = "prctl"
+    fn close_range(first: u32, last: u32, flags: i32) -> i32 = "close_range"
+    fn entropy(@ptr mut raw: [u8], n: u64, flags: u32) -> i64 = "getrandom"
+    fn pread(fd: i32, @ptr mut data: [u8], n: u64, offset: i64) -> i64 = "pread"
+    fn server_method() -> u64 = "TLS_server_method"
+    fn client_method() -> u64 = "TLS_client_method"
+    fn new_ctx(method: u64) -> u64 = "SSL_CTX_new"
+    fn free_ctx(ctx: u64) = "SSL_CTX_free"
+    fn ctx_control(ctx: u64, command: i32, value: i64, ptr: u64) -> i64 = "SSL_CTX_ctrl"
+    fn chain(ctx: u64, @ptr path: [u8]) -> i32 = "SSL_CTX_use_certificate_chain_file"
+    fn private_key(ctx: u64, @ptr path: [u8], format: i32) -> i32 = "SSL_CTX_use_PrivateKey_file"
+    fn match_key(ctx: u64) -> i32 = "SSL_CTX_check_private_key"
+    fn verify_locations(ctx: u64, @ptr file: [u8], ptr: u64) -> i32 = "SSL_CTX_load_verify_locations"
+    fn verify(ctx: u64, mode: i32, callback: u64) = "SSL_CTX_set_verify"
+    fn new_tls(ctx: u64) -> u64 = "SSL_new"
+    fn free_tls(ssl: u64) = "SSL_free"
+    fn transport(ssl: u64, fd: i32) -> i32 = "SSL_set_fd"
+    fn hostname(ssl: u64, @ptr host: [u8]) -> i32 = "SSL_set1_host"
+    fn tls_accept(ssl: u64) -> i32 = "SSL_accept"
+    fn tls_connect(ssl: u64) -> i32 = "SSL_connect"
+    fn tls_get_error(ssl: u64, rc: i32) -> i32 = "SSL_get_error"
+    fn clear_errors() = "ERR_clear_error"
+    fn tls_read(ssl: u64, @ptr mut data: [u8], n: i32) -> i32 = "SSL_read"
+    fn tls_write(ssl: u64, @ptr data: [u8], n: i32) -> i32 = "SSL_write"
+    fn tls_close(ssl: u64) -> i32 = "SSL_shutdown"
+    fn tls_pending(ssl: u64) -> i32 = "SSL_pending"
+    fn identity(ssl: u64) -> i64 = "SSL_get_verify_result"
     fn empty_set(@ptr mut mask: [u64]) -> i32 = "sigemptyset"
     fn add_signal(@ptr mut mask: [u64], sig: i32) -> i32 = "sigaddset"
     fn block(op: i32, @ptr mask: [u64], prior: u64) -> i32 = "sigprocmask"
@@ -26,23 +59,35 @@ extern service System {
 // Queued bytes across clients are separate from the key payload limit.
 // Buffers larger than 64 KiB are released after drain.
 pub const QUEUE_LIMIT: u64 = 16777216
-struct Peer { fd: i32, inbox: std.bytes.Bytes, outbox: std.bytes.Bytes, quitting: bool, authenticated: bool, last: u64 }
+struct Peer { fd: i32, tls: u64, ready: bool, want: i32, inbox: std.bytes.Bytes, outbox: std.bytes.Bytes, quitting: bool, authenticated: bool, last: u64 }
 
 priv fn z(s: str) -> Vec<u8> { let v=std.bytes.of_str(s);v.push(0);v }
-priv fn address(port: u64) -> Vec<u8> {
+priv fn address(host: u32, port: u64) -> Vec<u8> {
     let addr=Vec.filled<u8>(16,0)
     addr[0]=2
     addr[2]=(port>>8).to_u8()
     addr[3]=(port&255).to_u8()
-    addr[4]=127
-    addr[7]=1
+    for i in 0..4u64 { addr[7-i]=((host>>(8*i).to_u32())&255).to_u8() }
     addr
 }
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns/1000000 }
 
-priv fn consume(mut db: Store,mut c: Peer,secret: Vec<u8>) needs { std.sys.Fs, std.sys.Clock, System } {
+priv fn write_command(op: str) -> bool {
+    op=="SET" || op=="DEL" || op=="MSET" || op=="MSETNX" || op=="GETDEL" ||
+    op=="INCR" || op=="DECR" || op=="INCRBY" || op=="DECRBY" || op=="EXPIRE" || op=="PEXPIRE" || op=="PERSIST"
+}
+
+priv fn consume(mut db: Store,mut c: Peer,secret: Vec<u8>,mut j: Journal,config: Options) needs { std.sys.Fs, std.sys.Clock, System } fails { Invalid } {
     let pos=0u64
     while pos<c.inbox.len() {
+        if c.authenticated && j.ready {
+            let next=get_frame(db,c.inbox.view_of(),pos,mut c.outbox,-1)
+            if next>0 {
+                pos=next
+                if c.outbox.len()>MAX_REPLY { c.quitting=true;break }
+                continue
+            }
+        }
         let f=try { parse(c.inbox.view_of(),pos)? } catch {
             Partial {} => break,
             Invalid {} => {
@@ -66,9 +111,62 @@ priv fn consume(mut db: Store,mut c: Peer,secret: Vec<u8>) needs { std.sys.Fs, s
             c.outbox.push_str("-NOAUTH authentication required\r\n")
             continue
         }
-        try { execute(mut db,f.args,now_ms(),mut c.outbox)? } catch {
-            Invalid {} => c.outbox.push_str("-ERR invalid argument, length or integer range\r\n")
+        let now=now_ms()
+        let logged=false
+        if j.fd>=0 {
+            let op=text(f.args[0]).upper()
+            let follower= !config.replication.source.is_empty()
+            if op=="BKV.SYNC" && config.replication.export_log {
+                try { sync_reply(j,f.args,mut c.outbox)? } catch { Invalid {} => c.outbox.push_str("-ERR invalid journal request\r\n") }
+                if c.outbox.len()>MAX_REPLY { c.quitting=true;break }
+                continue
+            }
+            if op=="INFO" && (f.args.len()==1 || (f.args.len()==2 && text(f.args[1]).lower()=="replication")) {
+                let role=if follower { "slave" } else { "master" }
+                let state=if j.connected { "up" } else { "down" }
+                let info="# Replication\r\nrole:$role\r\nmaster_repl_offset:${j.size}\r\n"
+                if follower { info.push("master_link_status:$state\r\nslave_repl_offset:${j.size}\r\n") }
+                bulk(mut c.outbox,std.bytes.of_str(info))
+                continue
+            }
+            if follower && (write_command(op) || op=="REWRITEAOF" || op=="SAVE") {
+                c.outbox.push_str("-READONLY replica cannot accept writes\r\n")
+                continue
+            }
+            if !j.ready && op!="PING" {
+                c.outbox.push_str("-LOADING waiting for initial synchronization\r\n")
+                continue
+            }
+            if op=="DEL" {
+                let valid_keys=for i in 1..f.args.len() {
+                    if f.args[i].len()>65536 { break false }
+                } else { true }
+                if !valid_keys { c.outbox.push_str("-ERR key too long\r\n");continue }
+            }
+            if op=="REWRITEAOF" && f.args.len()==1 {
+                compact(db,mut j,now)?
+                c.outbox.push_str("+OK\r\n")
+                continue
+            }
+            if op=="AOFINFO" && f.args.len()==1 {
+                bulk(mut c.outbox,std.bytes.of_str("${j.id} ${j.size}"))
+                continue
+            }
+            logged=write_command(op)
+            if logged { db.dirty=false }
         }
+        let ok=try {
+            execute(mut db,f.args,now,mut c.outbox)?
+            true
+        } catch {
+            Invalid {} => {
+                c.outbox.push_str("-ERR invalid argument, length or integer range\r\n")
+                false
+            }
+        }
+        // Replies are buffered. A storage error must stop the event loop
+        // before this change is acknowledged or becomes visible to readers.
+        if logged && ok && db.dirty { persist_change(db,mut j,f.args,now)? }
         if c.outbox.len()>MAX_REPLY { c.quitting=true;break }
     }
     if pos==c.inbox.len() && pos>65536 { c.inbox=std.bytes.Bytes.new() }
@@ -76,7 +174,11 @@ priv fn consume(mut db: Store,mut c: Peer,secret: Vec<u8>) needs { std.sys.Fs, s
     if c.inbox.len()>=MAX_FRAME { c.quitting=true }
 }
 
-priv fn serve(mut db: Store,port: u64,secret: Vec<u8>,interval: u64) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, System } fails { Invalid } {
+priv fn serve(mut db: Store,config: Options,secret: Vec<u8>,interval: u64,mut j: Journal) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, System } fails { Invalid } {
+    let ctx=context(config.tls,true)?
+    defer { if ctx!=0 { System.free_ctx(ctx) } }
+    require(config.host==LOCAL || (ctx!=0 && !secret.is_empty()))?
+    let port=config.port
     db.dirty=false
     let stop=if interval>0 { shutdown_fd()? } else { -1i32 }
     defer { if stop>=0 { let _=System.close(stop) } }
@@ -85,29 +187,35 @@ priv fn serve(mut db: Store,port: u64,secret: Vec<u8>,interval: u64) -> u8 needs
     let listener=System.socket(2,0x80801,0)
     require(listener>=0)?
     defer { let _=System.close(listener) }
-    require(System.option(listener,1,2,[1],4)==0 && System.bind(listener,address(port),16)==0 && System.listen(listener,64)==0)?
-    std.sys.Stdio.eprintln("BloodKV listening on 127.0.0.1:$port")
+    require(System.option(listener,1,2,[1],4)==0 && System.bind(listener,address(config.host,port),16)==0 && System.listen(listener,64)==0)?
+    let mode=if ctx!=0 { "TLS" } else { "local plaintext" }
+    std.sys.Stdio.eprintln("BloodKV listening on port $port ($mode)")
+    let upstream=replicate(config.replication,secret,j)?
+    defer { if upstream>=0 { let _=System.close(upstream) } }
     let clients=Vec.new<Peer>()
-    let events=Vec.with_capacity<i32>(132)
+    let events=Vec.filled<i32>(132,0)
+    events[0]=listener
+    events[1]=1
     let buf=Vec.filled<u8>(16384,0)
     let pending=0u64
     loop {
         // Linux pollfd packs one fd and two 16-bit events fields.
-        events.clear()
-        events.push(listener)
-        events.push(1)
         let count=clients.len()
         for i in 0..count {
-            events.push(clients[i].fd)
-            events.push(if clients[i].outbox.len()>0 { 4 } else { 1 })
+            events[2+2*i]=clients[i].fd
+            events[3+2*i]=clients[i].want
         }
-        if stop>=0 { events.push(stop);events.push(1) }
-        let total=events.len()/2
+        let total=count+1
+        if upstream>=0 { events[total*2]=upstream;events[total*2+1]=1;total+=1 }
+        if stop>=0 { events[total*2]=stop;events[total*2+1]=1;total+=1 }
         let ready=System.poll(mut events,total,1000)
         require(ready>=0)?
         let tick=std.sys.Clock.now()
+        if upstream>=0 && events[3+2*count]>>16!=0 {
+            apply_replication(upstream,mut db,mut j,now_ms())?
+        }
         if stop>=0 {
-            let leaving=events[events.len()-1]>>16!=0
+            let leaving=events[total*2-1]>>16!=0
             if leaving || tick>=scheduled {
                 if db.dirty && !checkpoint(mut db,now_ms()) {
                     std.sys.Stdio.eprintln("bloodkv: snapshot failed, check directory permissions and free space")
@@ -123,7 +231,8 @@ priv fn serve(mut db: Store,port: u64,secret: Vec<u8>,interval: u64) -> u8 needs
                 if clients.len()>=64 { let _=System.close(fd) }
                 else {
                     let _=System.option(fd,6,1,[1],4)
-                    clients.push(Peer { fd,inbox:std.bytes.Bytes.new(),outbox:std.bytes.Bytes.new(),quitting:false,authenticated:secret.is_empty(),last:tick })
+                    let tls=try { channel(ctx,fd)? } catch { Invalid {} => { let _=System.close(fd);continue } }
+                    clients.push(Peer { fd,tls,ready:tls==0,want:1,inbox:std.bytes.Bytes.new(),outbox:std.bytes.Bytes.new(),quitting:false,authenticated:secret.is_empty(),last:tick })
                 }
             }
         }
@@ -133,33 +242,103 @@ priv fn serve(mut db: Store,port: u64,secret: Vec<u8>,interval: u64) -> u8 needs
             let i=count-1-offset
             let fd=clients[i].fd
             let flags=events[3+2*i]>>16
-            if flags==0 && tick-clients[i].last<300000000000 { continue }
-            let c=try { clients.swap_remove(i)? } catch { _ => fail Invalid {} }
-            pending-=c.inbox.len()+c.outbox.len()
-            let keep=tick-c.last<300000000000 && (flags&40)==0
-            if keep && (flags&1)!=0 {
+            let limit=if clients[i].ready { 300000000000u64 } else { 10000000000u64 }
+            if flags==0 && tick-clients[i].last<limit { continue }
+            // A complete request on an idle plaintext connection can
+            // finish in this loop. Pass every unread byte to the same
+            // decoder on fragmentation, pipelining or a different verb.
+            let buffered=0u64
+            if flags==1 && clients[i].tls==0 && clients[i].authenticated && j.ready &&
+                clients[i].inbox.len()==0 && clients[i].outbox.len()==0 && tick-clients[i].last<limit {
                 let n=System.read(fd,mut buf,16384)
-                if n<=0 || pending+c.inbox.len()+n.to_u64()>QUEUE_LIMIT { keep=false }
-                else {
-                    c.inbox.push_bytes(buf[0..n.to_u64()])
-                    consume(mut db,mut c,secret)
+                if n<=0 {
+                    let _=System.close(fd)
+                    let _=try { clients.swap_remove(i)? } catch { _ => fail Invalid {} }
+                    continue
+                }
+                buffered=n.to_u64()
+                if pending+buffered<=QUEUE_LIMIT {
+                    let next=get_frame(db,buf[0..buffered],0,mut clients[i].outbox,fd)
+                    if next==buffered {
+                        clients[i].last=tick
+                        let queued=clients[i].outbox.len()
+                        if queued>0 {
+                            if pending+queued>QUEUE_LIMIT {
+                                let _=System.close(fd)
+                                let _=try { clients.swap_remove(i)? } catch { _ => fail Invalid {} }
+                                continue
+                            }
+                            clients[i].want=4
+                            pending+=queued
+                        }
+                        continue
+                    }
                 }
             }
-            if keep && (flags&5)!=0 && c.outbox.len()>0 {
-                let sent=System.write(fd,c.outbox.view_of(),c.outbox.len())
-                if sent<=0 { keep=false }
-                else if sent.to_u64()==c.outbox.len() && sent>65536 { c.outbox=std.bytes.Bytes.new() }
-                else { c.outbox.consume(sent.to_u64()) }
+            let stay=try { process_peer(mut db,mut clients[i],mut j,mut pending,mut buf,config,secret,flags,tick,limit,buffered)? } catch {
+                Invalid {} => return 1
             }
-            let retained=c.inbox.len()+c.outbox.len()
-            if pending+retained>QUEUE_LIMIT { keep=false }
-            if flags!=0 { c.last=tick }
-            if !keep || (c.quitting && c.outbox.len()==0) || ((flags&16)!=0 && (flags&5)==0) {
-                let _=System.close(fd)
-            } else {
-                pending+=retained
-                clients.push(move c)
+            if !stay {
+                disconnect(Stream { fd,tls:clients[i].tls })
+                let _=try { clients.swap_remove(i)? } catch { _ => fail Invalid {} }
             }
         }
     }
+}
+
+priv fn process_peer(mut db: Store,mut c: Peer,mut j: Journal,mut pending: u64,mut buf: [u8],
+                     config: Options,secret: Vec<u8>,flags: i32,tick: u64,limit: u64,buffered: u64) -> bool
+    needs { System,std.sys.Fs,std.sys.Clock,std.sys.Stdio } fails { Invalid } {
+    let fd=c.fd
+    pending-=c.inbox.len()+c.outbox.len()
+    let stream=Stream { fd,tls:c.tls }
+    let keep=tick-c.last<limit && (flags&40)==0
+    let reading=c.outbox.len()==0
+    let partial=false
+    if keep && !c.ready {
+        System.clear_errors()
+        let rc=System.tls_accept(c.tls)
+        if rc==1 { c.ready=true;c.want=1 }
+        else { c.want=want(c.tls,rc.to_i64());keep=c.want!=0 }
+    }
+    if keep && c.ready && reading && (flags&5)!=0 {
+        let n=if buffered>0 { buffered.to_i64() } else { read_stream(stream,mut buf) }
+        if n<=0 { c.want=want(c.tls,n);keep=c.want!=0 }
+        else if pending+c.inbox.len()+n.to_u64()>QUEUE_LIMIT { keep=false }
+        else {
+            c.want=1
+            let size=n.to_u64()
+            let next=if buffered==0 && c.authenticated && j.ready && c.inbox.len()==0 { get_frame(db,buf[0..size],0,mut c.outbox,if c.tls==0 { fd } else { -1 }) } else { 0u64 }
+            // A direct plaintext write may have filled the socket. Wait
+            // for writability before trying to send its remaining suffix.
+            if next==size && c.tls==0 && c.outbox.len()>0 {
+                partial=true
+                c.want=4
+            }
+            if next<size {
+                c.inbox.push_bytes(buf[next..size])
+                try { consume(mut db,mut c,secret,mut j,config)? } catch {
+                    Invalid {} => {
+                        std.sys.Stdio.eprintln("bloodkv: journal operation failed, stopping before acknowledgement")
+                        fail Invalid {}
+                    }
+                }
+            }
+        }
+    }
+    if keep && !partial && (flags&5)!=0 && c.outbox.len()>0 {
+        let sent=write_stream(stream,c.outbox.view_of())
+        if sent<=0 { c.want=want(c.tls,sent);keep=c.want!=0 }
+        else if sent.to_u64()==c.outbox.len() && sent>65536 { c.outbox=std.bytes.Bytes.new() }
+        else { c.outbox.consume(sent.to_u64()) }
+        if sent>0 { c.want=if c.outbox.len()>0 { 4 } else { 1 } }
+    }
+    let retained=c.inbox.len()+c.outbox.len()
+    if pending+retained>QUEUE_LIMIT { keep=false }
+    if flags!=0 && c.ready { c.last=tick }
+    if !keep || (c.quitting && c.outbox.len()==0) || ((flags&16)!=0 && (flags&5)==0) {
+        return false
+    }
+    pending+=retained
+    true
 }

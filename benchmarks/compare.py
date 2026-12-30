@@ -27,7 +27,7 @@ def choose_port():
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
 
-def bench(engine, binary, port, cpus, depth, count, cwd):
+def bench(engine, binary, port, cpus, depth, count, cwd, only_get=False):
     name = str(binary)
     command = [name, "serve", "-p", str(port)] if engine == "BloodKV" else [
         name, "--bind", "127.0.0.1", "--port", str(port), "--save", "",
@@ -59,6 +59,8 @@ def bench(engine, binary, port, cpus, depth, count, cwd):
         for task, args in [("SET", ["SET", "bench:__rand_int__", payload]),
                            ("GET", ["GET", "bench:__rand_int__"]),
                            ("INCR", ["INCR", "counter"])]:
+            if only_get and task != "GET":
+                continue
             for size in [min(9600, count), count]:
                 cmd = ["taskset", "-c", str(cpus[1]), "redis-benchmark", "-h",
                        "127.0.0.1", "-p", str(port), "-c", "20", "-P", str(depth),
