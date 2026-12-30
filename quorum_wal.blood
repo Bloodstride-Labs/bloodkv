@@ -20,7 +20,22 @@ priv fn wal_frame(mut wire: std.bytes.Bytes, i: u64, item: Entry, seed: u32) -> 
 
 priv fn wal_write(mut q: Quorum, data: [u8], next: u32, stable: bool) needs { System } fails { Invalid } {
     require(q.wal>=0 && q.wal_size+data.len()<=VOTER_MAX)?
-    send(q.wal,data)?
+    // Only this process owns the locked store. If the kernel accepted
+    // a partial append and a later write failed, discard exactly the bytes
+    // of this attempt. Never infer a safe boundary from a damaged file.
+    let at=0u64
+    while at<data.len() {
+        let wrote=System.write(q.wal,data[at..data.len()],data.len()-at)
+        if wrote<=0 {
+            if at>0 && System.file_offset(q.wal,0,2)==(q.wal_size+at).to_i64() {
+                require(System.resize_file(q.wal,q.wal_size.to_i64())==0)?
+                require(System.data_sync(q.wal)==0)?
+            }
+            // Always stop before acknowledging, even after a clean rollback.
+            fail Invalid {}
+        }
+        at+=wrote.to_u64()
+    }
     q.flushing=true
     if stable { flush_voter(mut q)? }
     q.wal_size+=data.len()

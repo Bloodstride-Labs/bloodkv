@@ -55,7 +55,9 @@ jobs:
       - name: Disconnect and reconnect a live leader inside a private network
         run: sudo timeout -k 10 240 unshare -n /usr/bin/python3 tests/partition.py
       - name: Check disk exhaustion and permission loss on private tmpfs
-        run: sudo timeout -k 5 60 bash tests/storage.sh
+        run: |
+          sudo timeout -k 5 60 bash tests/storage.sh
+          sudo timeout -k 5 150 unshare -m -n --propagation private bash -ec 'ip link set lo up && /usr/bin/python3 tests/space.py'
       - name: Load test and verify the final counter
         run: timeout 90 bash tests/load.sh
       - name: Check the Ubuntu package
