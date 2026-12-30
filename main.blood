@@ -85,12 +85,13 @@ priv fn client(port: u64,args: Vec<str>,offset: u64,secret: Vec<u8>) -> u8 needs
 priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, System } fails { Invalid } {
     let server=!args.is_empty() && args[0]=="serve"
     let file=""
+    let frequency=0u64
     let secret_path=""
     let port=6380u64
     let at=if server { 1u64 } else { 0u64 }
     while at<args.len() && args[at].starts_with("-") {
         if args[at]=="--help" {
-            std.sys.Stdio.eprintln("bloodkv serve [--port 6380] [--snapshot FILE] [--password-file FILE]\nbloodkv-cli [-p 6380] [--password-file FILE] COMMAND [ARG ...]")
+            std.sys.Stdio.eprintln("bloodkv serve [--port 6380] [--snapshot FILE] [--save-every SECONDS] [--password-file FILE]\nbloodkv-cli [-p 6380] [--password-file FILE] COMMAND [ARG ...]")
             return 0
         }
         require(at+1<args.len())?
@@ -100,20 +101,29 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
         } else if args[at]=="--password-file" {
             require(secret_path.is_empty() && !args[at+1].is_empty())?
             secret_path=args[at+1].clone()
+        } else if args[at]=="--save-every" && server {
+            frequency=std.text.parse_u64(args[at+1]) ?? 0
+            require(frequency>0 && frequency<=86400)?
         } else if args[at]=="--snapshot" && server {
             file=args[at+1].clone()
             require(!file.is_empty() && !file.starts_with(".") && !file.contains("/"))?
         } else { fail Invalid {} }
         at+=2
     }
+    require(frequency==0 || !file.is_empty())?
+    if !secret_path.is_empty() && !file.is_empty() {
+        let components=secret_path.split("/")
+        let name=components[components.len()-1]
+        require(name!=file && name!="$file.pending" && name!="$file.lock")?
+    }
     let secret=password(secret_path)?
     if !server {
-        if args.len()==1 && args[0]=="version" { std.sys.Stdio.eprintln("bloodkv 0.2.0");return 0 }
+        if args.len()==1 && args[0]=="version" { std.sys.Stdio.eprintln("bloodkv 0.2.1");return 0 }
         return client(port,args,at,secret)?
     }
     require(at==args.len())?
     let db=empty(file)
-    if file.is_empty() { return serve(mut db,port,secret)? }
+    if file.is_empty() { return serve(mut db,port,secret,0)? }
     let _=System.mask(63)
     let fd=System.open(z("$file.lock"),0xa0042,384)
     require(fd>=0)?
@@ -125,7 +135,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
         let bytes=try { std.sys.Fs.read(file)? } catch { _ => fail Invalid {} }
         try { restore(mut db,bytes,now_ms())? } catch { Partial {} => fail Invalid {}, _ => ? }
     }
-    serve(mut db,port,secret)?
+    serve(mut db,port,secret,frequency)?
 }
 
 pub fn main() -> u8 {

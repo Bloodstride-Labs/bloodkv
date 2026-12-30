@@ -1,0 +1,23 @@
+namespace bloodkv
+
+// Scheduled mode handles termination on the same thread that owns the
+// store. No file IO, allocation or database operations in a signal handler.
+priv fn shutdown_fd() -> i32 needs { System } fails { Invalid } {
+    let mask=Vec.filled<u64>(16,0)
+    require(System.empty_set(mut mask)==0)?
+    require(System.add_signal(mut mask,2)==0 && System.add_signal(mut mask,15)==0)?
+    require(System.block(0,mask,0)==0)?
+    let fd=System.signal_fd(-1,mask,0x80800)
+    require(fd>=0)?
+    fd
+}
+
+priv fn checkpoint(mut db: Store, now: i64) -> bool needs { System, std.sys.Fs } {
+    sweep(mut db,now)
+    let ok=save(db)
+    if ok {
+        db.dirty=false
+        db.saved=now/1000
+    }
+    ok
+}

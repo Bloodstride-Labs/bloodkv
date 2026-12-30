@@ -1,17 +1,17 @@
 namespace bloodkv
 
 struct Value { bytes: Vec<u8>, expires: i64 }
-struct Store { data: Map<Vec<u8>,Value>, used: u64, file: str }
+struct Store { data: Map<Vec<u8>,Value>, used: u64, file: str, dirty: bool, saved: i64 }
 pub const LIMIT: u64 = 33554432
 
-priv fn empty(file: str) -> Store { Store { data:Map.new(),used:0,file:file.clone() } }
+priv fn empty(file: str) -> Store { Store { data:Map.new(),used:0,file:file.clone(),dirty:false,saved:0 } }
 priv fn present(db: Store, key: Vec<u8>, now: i64) -> bool {
-    if !db.data.contains(key) { return false }
-    let v=db.data.get(key) ?? Value { bytes:[],expires:1 }
-    v.expires==0 || v.expires>now
+    if db.data.get_view(key) is .Some(v) { return v.expires==0 || v.expires>now }
+    false
 }
 priv fn drop_key(mut db: Store, key: Vec<u8>) {
     if db.data.remove(key.clone()) is .Some(value) {
+        db.dirty=true
         db.used-=key.len()+value.bytes.len()
     }
 }
@@ -21,17 +21,26 @@ priv fn sweep(mut db: Store, now: i64) {
 }
 priv fn put(mut db: Store,key: Vec<u8>,value: Vec<u8>,expires: i64,now: i64) -> bool {
     if key.len()>65536 || value.len()>MAX_VALUE { return false }
-    if db.used+key.len()+value.len()>LIMIT || db.data.len()>=100000 { sweep(mut db,now) }
-    let before=0u64
-    if db.data.index_of_opt(key) is .Some(idx) {
-        let old=db.data.values_view()[idx]
-        before=key.len()+old.bytes.len()
-    } else if db.data.len()>=100000 { return false }
-    let total=db.used-before+key.len()+value.len()
-    if total>LIMIT { return false }
-    db.data.insert(key.clone(),Value { bytes:value.clone(),expires })
-    db.used=total
-    true
+    // Replacements only need the net growth. Avoid a full expiry sweep
+    // for an overwrite in a full store.
+    for pass in 0..2u64 {
+        if db.data.index_of_opt(key) is .Some(idx) {
+            let total=db.used-db.data.values_view()[idx].bytes.len()+value.len()
+            if total<=LIMIT {
+                db.data.with_value_mut(idx) { mut item => item.bytes=value.clone();item.expires=expires }
+                db.used=total
+                db.dirty=true
+                return true
+            }
+        } else if db.data.len()<100000 && db.used+key.len()+value.len()<=LIMIT {
+            db.data.insert(key.clone(),Value { bytes:value.clone(),expires })
+            db.used+=key.len()+value.len()
+            db.dirty=true
+            return true
+        }
+        if pass==0 { sweep(mut db,now) }
+    }
+    false
 }
 priv fn get_value(db: Store,key: Vec<u8>) -> Value {
     db.data.get(key) ?? Value { bytes:[],expires:0 }
@@ -48,9 +57,9 @@ priv fn execute(mut db: Store,args: Vec<Vec<u8>>,now: i64,mut out: std.bytes.Byt
     let op=text(args[0]).upper()
     if op=="PING" && n==1 { out.push_str("+PONG\r\n");return }
     if (op=="PING" || op=="ECHO") && n==2 { bulk(mut out,args[1]);return }
+    if op=="LASTSAVE" && n==1 { integer(mut out,db.saved);return }
     if op=="SAVE" && n==1 {
-        sweep(mut db,now)
-        if save(db) { out.push_str("+OK\r\n") } else { out.push_str("-ERR snapshot unavailable\r\n") }
+        if checkpoint(mut db,now) { out.push_str("+OK\r\n") } else { out.push_str("-ERR snapshot unavailable\r\n") }
         return
     }
     if op=="DBSIZE" && n==1 { sweep(mut db,now);integer(mut out,db.data.len().to_i64());return }
@@ -68,24 +77,34 @@ priv fn execute(mut db: Store,args: Vec<Vec<u8>>,now: i64,mut out: std.bytes.Byt
         integer(mut out,hits)
         return
     }
-    if op=="GET" || op=="MGET" {
-        require(n>=2 && (op=="MGET" || n==2))?
+    if op=="GET" {
+        require(n==2)?
+        if db.data.get_view(args[1]) is .Some(v) {
+            if v.expires==0 || v.expires>now { bulk(mut out,v.bytes);return }
+        }
+        out.push_str("$-1\r\n")
+        return
+    }
+    if op=="MGET" {
+        require(n>=2)?
         let reply=std.bytes.Bytes.new()
-        if op=="MGET" { reply.push_str("*${n-1}\r\n") }
+        reply.push_str("*${n-1}\r\n")
         for i in 1..n {
-            if !present(db,args[i],now) { reply.push_str("$-1\r\n") }
-            else {
-                let value=get_value(db,args[i])
-                require(reply.len()+value.bytes.len()+32<=MAX_REPLY)?
-                bulk(mut reply,value.bytes)
+            if db.data.get_view(args[i]) is .Some(value) {
+                if value.expires==0 || value.expires>now {
+                    require(reply.len()+value.bytes.len()+32<=MAX_REPLY)?
+                    bulk(mut reply,value.bytes)
+                    continue
+                }
             }
+            reply.push_str("$-1\r\n")
         }
         out.push_bytes(reply.view_of())
         return
     }
     require(n>=2 && args[1].len()<=65536)?
     let key=args[1]
-    let found=present(db,key,now)
+    let found=(op!="SET" || n>3) && present(db,key,now)
     if op=="GETDEL" {
         require(n==2)?
         if found { bulk(mut out,get_value(db,key).bytes) } else { out.push_str("$-1\r\n") }
