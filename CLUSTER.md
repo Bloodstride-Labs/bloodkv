@@ -105,3 +105,13 @@ sudo unshare -n /usr/bin/python3 tests/partition.py
 ~~~
 
 [Cluster transitions](quorum.blood) · [Peer protocol](quorum_rpc.blood) · [Durable state](quorum_log.blood) · [Voter log](quorum_wal.blood) · [Group commit](group_commit.blood) · [Checkpoints](quorum_snapshot.blood) · [Client routing](cluster_client.blood)
+
+## Read latency in 0.6.0
+
+Use the normal three-voter configuration. On dedicated low-latency hosts you can add `--read-spin-us 400` to each server command. The option accepts 1 through 500 microseconds. Omit it for the default blocking behavior. It applies only to cluster servers. The voter format and protocol stay compatible with 0.5.1.
+
+The leader sends an authenticated, empty AppendEntries request after it has a complete client GET. The fast path reuses the encoding of a matching term, leader and committed log prefix. The follower compares the entire request including its credentials, verifies its current state and replies over TLS. Changes in term or index, split frames and interrupted connections take the general protocol path or fail closed. No vote is reused across independent reads. There is no clock-based read lease.
+
+With polling enabled the leader briefly polls for an incoming vote before the standard bounded TLS read. After serving an eligible read or heartbeat, servers also poll the full descriptor set for the next event within one window. A busy stream can keep two cores occupied. This setting is a scheduling choice only. It changes no election or socket timeout. Compare [the cost and latency measurements](benchmarks/READS.md) before enabling it.
+
+Run `python3 tests/read_index.py` to check warmed connections after both peers are suspended and after another leader takes over. The [three-guest experiment](tests/power/README.md) exercises acknowledged data through abrupt virtual power loss and restart.

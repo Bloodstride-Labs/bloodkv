@@ -1,0 +1,83 @@
+namespace bloodkv
+
+// Store the wire format of a no-op AppendEntries and its expected shape.
+// This is a codec only. Every read sends bytes after admission and consumes
+// one new reply on a TLS stream with at most one RPC in flight.
+struct Probe {
+    term: u64 = 0
+    index: u64 = 0
+    leader: u64 = 0
+    frame: std.bytes.Bytes = std.bytes.Bytes.new()
+    expected: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn current_probe(q: Quorum) -> bool {
+    q.probe.leader!=0 && q.probe.leader==q.leader && q.probe.term==q.disk.term &&
+        q.probe.index==q.disk.last && q.disk.committed==q.disk.last && q.applied==q.disk.last
+}
+
+priv fn prepare_probe(mut q: Quorum) {
+    if current_probe(q) { return }
+    let term=q.disk.term
+    let index=q.disk.last
+    let leader=q.leader
+    let frame=encode_packet(q,Packet { op:"append",from:leader,term,prev:index,prior:term,commit:index })
+    let expected=std.bytes.Bytes.new()
+    request(mut expected,[std.bytes.of_str("$term"),[49],std.bytes.of_str("$index")])
+    q.probe=Probe { term,index,leader,frame,expected }
+}
+
+// The normal authenticated path primes this only after applying the log.
+// Match the complete original frame, including credential and roster.
+// Changes of term, prefix, role or sender require regular Raft processing.
+priv fn fast_heartbeat(mut q: Quorum, input: [u8],mut out: std.bytes.Bytes) -> bool needs { System,std.sys.Clock } fails { Invalid } {
+    if q.leader==q.disk.node || input.len()!=q.probe.frame.len() || !current_probe(q) ||
+        q.flushing || q.receiving!=0 || System.compare(input,q.probe.frame.view_of(),input.len())!=0 { return false }
+    if term_at(q,q.disk.last)?!=q.disk.term { return false }
+    delay_election(mut q)?
+    out.push_bytes(q.probe.expected.view_of())
+    true
+}
+
+priv fn probe_vote(stream: Stream, p: Probe, spin_ns: u64) -> Answer needs { System,std.sys.Clock } fails { Invalid } {
+    send_all(stream,p.frame.view_of())?
+    if spin_ns!=0 {
+        // At the deadline the usual bounded TLS read takes over.
+        let flags=Vec.filled<i32>(2,0)
+        flags[0]=stream.fd
+        flags[1]=1
+        let deadline=std.sys.Clock.now()+spin_ns
+        while System.poll(mut flags,1,0)==0 && std.sys.Clock.now()<deadline {}
+    }
+    let buf=Vec.filled<u8>(128,0)
+    let n=read_stream(stream,mut buf)
+    require(n>0)?
+    if n.to_u64()==p.expected.len() && System.compare(buf,p.expected.view_of(),n.to_u64())==0 {
+        return Answer { term:p.term,ok:true,hint:p.index }
+    }
+    // A higher term or a split TLS record still goes through the full parser.
+    receive_more(stream,buf[0..n.to_u64()])?
+}
+
+test "the empty append codec is scoped to one applied prefix and term" {
+    provide { std.sys.Host,System } {
+        let q=Quorum { leader:1,applied:7,key:[9,10],disk:Durable { roster:"local",node:2,term:3,
+            floor:7,floor_term:3,last:7,committed:7 } }
+        prepare_probe(mut q)
+        let frame=q.probe.frame.view_of().to_vec()
+        let out=std.bytes.Bytes.new()
+        assert fast_heartbeat(mut q,frame,mut out)?
+        assert out.len()>0
+        let bad=frame.clone()
+        bad[bad.len()-1]=0
+        assert !fast_heartbeat(mut q,bad,mut out)?
+        q.leader=3
+        assert !fast_heartbeat(mut q,frame,mut out)?
+        q.leader=1
+        q.applied=6
+        assert !fast_heartbeat(mut q,frame,mut out)?
+        q.applied=7
+        q.disk.term=4
+        assert !fast_heartbeat(mut q,frame,mut out)?
+    }
+}

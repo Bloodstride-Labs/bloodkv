@@ -1,6 +1,6 @@
 # BloodKV benchmarks
 
-[Cluster results with synchronous replication](DURABLE.md) · [One-client samples](sync-1.json) · [Eight-client samples](sync-8.json)
+[Single-client GET and CPU](READS.md) · [Cluster results with synchronous replication](DURABLE.md) · [One-client samples](sync-1.json) · [Eight-client samples](sync-8.json)
 
 The results below are for earlier standalone releases.
 

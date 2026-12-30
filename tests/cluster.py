@@ -14,7 +14,8 @@ from tls import cli, client, keys, port, server
 
 
 class Group:
-    def __init__(self, home):
+    def __init__(self, home, *, server_args=()):
+        self.server_args = server_args
         self.home = Path(home)
         self.secret = keys(self.home)
         self.peer = self.home / "peer"
@@ -56,6 +57,7 @@ class Group:
         args = [
             server,
             "serve",
+            *self.server_args,
             "--cluster",
             self.config,
             "--node",

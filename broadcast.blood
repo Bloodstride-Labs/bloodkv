@@ -70,10 +70,21 @@ priv fn read_quorum(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.Clo
     if q.disk.committed==q.disk.last && !q.flushing {
         let term=q.disk.term
         let last=q.disk.last
-        let m=Packet { op:"append",from:q.disk.node,term,prev:last,prior:term_at(q,last)?,commit:last }
+        let prior=term_at(q,last)?
+        if prior==term && q.applied==last { prepare_probe(mut q) }
         for to in 1..4u64 {
             if to==q.disk.node || q.next[to]!=last+1 { continue }
-            let answer=contact(mut q,to,m)?
+            if q.retry[to]>std.sys.Clock.now() { continue }
+            let answer=if q.links[to].fd>=0 && prior==term && q.applied==last {
+                try { probe_vote(q.links[to],q.probe,q.spin_ns)? } catch { Invalid {} => {
+                    close_link(mut q,to)
+                    q.retry[to]=std.sys.Clock.now()+400000000
+                    continue
+                } }
+            } else {
+                contact(mut q,to,Packet { op:"append",from:q.disk.node,term,prev:last,prior,commit:last })?
+            }
+            if answer.term>q.disk.term { step_down(mut q,answer.term)? }
             if q.leader!=q.disk.node || q.disk.term!=term { return false }
             if answer.ok && answer.term==term { return true }
         }

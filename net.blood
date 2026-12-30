@@ -225,7 +225,18 @@ priv fn serve(mut db: Store,config: Options,secret: Vec<u8>,interval: u64,mut j:
         if upstream>=0 { events[total*2]=upstream;events[total*2+1]=1;total+=1 }
         if stop>=0 { events[total*2]=stop;events[total*2+1]=1;total+=1 }
         let cluster=j.quorum.disk.node>0
-        let ready=System.poll(mut events,total,if cluster { 40 } else { 1000 })
+        let ready=0i32
+        // Opt-in latency tradeoff. Always poll the whole set, including
+        // new clients. No idle polling after the bounded window expires.
+        if cluster && j.quorum.hot && j.quorum.spin_ns!=0 {
+            let until=std.sys.Clock.now()+j.quorum.spin_ns
+            loop {
+                ready=System.poll(mut events,total,0)
+                if ready!=0 || std.sys.Clock.now()>=until { break }
+            }
+            j.quorum.hot=false
+        }
+        if ready==0 { ready=System.poll(mut events,total,if cluster { 40 } else { 1000 }) }
         require(ready>=0)?
         let tick=std.sys.Clock.now()
         if cluster {
@@ -331,6 +342,25 @@ priv fn process_peer(mut db: Store,mut c: Peer,mut j: Journal,mut pending: u64,m
             c.want=1
             let size=n.to_u64()
             let next=if buffered==0 && c.authenticated && j.ready && c.inbox.len()==0 { get_frame(db,buf[0..size],0,mut c.outbox,if c.tls==0 { fd } else { -1 }) } else { 0u64 }
+            if j.quorum.disk.node!=0 && c.tls!=0 && c.inbox.len()==0 && c.outbox.len()==0 {
+                if fast_heartbeat(mut j.quorum,buf[0..size],mut c.outbox)? {
+                    j.quorum.hot=true
+                    next=size
+                } else if c.authenticated && !j.quorum.grouping && j.quorum.leader==j.quorum.disk.node {
+                    // Obtain a new read index after receiving the complete GET.
+                    // Never look up data before the second voter confirms.
+                    let slice=get_key(buf[0..size],0)
+                    if slice.begin>0 && slice.end+2==size {
+                        if read_quorum(mut j.quorum)? {
+                            j.quorum.hot=true
+                            next=get_value_frame(db,buf[0..size],slice,mut c.outbox,-1)
+                        } else {
+                            c.outbox.push_str("-CLUSTERDOWN no voting majority\r\n")
+                            next=size
+                        }
+                    }
+                }
+            }
             // A direct plaintext write may have filled the socket. Wait
             // for writability before trying to send its remaining suffix.
             if next==size && c.tls==0 && c.outbox.len()>0 {

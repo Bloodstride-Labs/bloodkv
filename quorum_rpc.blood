@@ -30,6 +30,10 @@ priv fn peer_frame(mut db: Store,mut q: Quorum,args: Vec<Vec<u8>>,mut c: Peer) n
     }
     c.quitting=false
     let reply=peer_request(mut db,mut q,m)?
+    if reply.ok && m.op=="append" && m.extra==0 && m.prev==q.disk.committed && m.commit==m.prev &&
+        m.prev==q.disk.last && m.term==m.prior {
+        prepare_probe(mut q)
+    }
     let ok=if reply.ok { "1" } else { "0" }
     request(mut c.outbox,[std.bytes.of_str("${reply.term}"),std.bytes.of_str(ok),std.bytes.of_str("${reply.hint}")])
 }
@@ -41,6 +45,15 @@ priv fn close_link(mut q: Quorum, to: u64) needs { System } {
     }
 }
 
+priv fn encode_packet(q: Quorum,m: Packet) -> std.bytes.Bytes {
+    let wire=std.bytes.Bytes.new()
+    request(mut wire,[std.bytes.of_str("BKV.RAFT"),q.key.clone(),std.bytes.of_str(q.disk.roster),
+        std.bytes.of_str("${m.from}"),std.bytes.of_str(m.op),std.bytes.of_str("${m.term}"),
+        std.bytes.of_str("${m.prev}"),std.bytes.of_str("${m.prior}"),std.bytes.of_str("${m.commit}"),
+        std.bytes.of_str("${m.extra}"),m.bytes.clone()])
+    wire
+}
+
 priv fn transmit(mut q: Quorum,to: u64,m: Packet) needs { System } fails { Invalid } {
     if q.links[to].fd<0 {
         let server=q.voters[to-1]
@@ -48,22 +61,28 @@ priv fn transmit(mut q: Quorum,to: u64,m: Packet) needs { System } fails { Inval
         q.links[to]=stream
         require(System.option(stream.fd,6,1,[1],4)==0)?
     }
-    let wire=std.bytes.Bytes.new()
-    request(mut wire,[std.bytes.of_str("BKV.RAFT"),q.key.clone(),std.bytes.of_str(q.disk.roster),
-        std.bytes.of_str("${m.from}"),std.bytes.of_str(m.op),std.bytes.of_str("${m.term}"),
-        std.bytes.of_str("${m.prev}"),std.bytes.of_str("${m.prior}"),std.bytes.of_str("${m.commit}"),
-        std.bytes.of_str("${m.extra}"),m.bytes.clone()])
+    let wire=encode_packet(q,m)
     send_all(q.links[to],wire.view_of())?
 }
 
 priv fn receive_answer(stream: Stream) -> Answer needs { System } fails { Invalid } {
+    receive_more(stream,[])?
+}
+
+priv fn receive_more(stream: Stream, initial: [u8]) -> Answer needs { System } fails { Invalid } {
     let buf=Vec.filled<u8>(4096,0)
     let wire=std.bytes.Bytes.new()
+    wire.push_bytes(initial)
     while wire.len()<4096 {
-        let n=read_stream(stream,mut buf)
-        require(n>0)?
-        wire.push_bytes(buf[0..n.to_u64()])
-        let f=try { parse(wire.view_of(),0)? } catch { Partial {} => continue, _ => ? }
+        let f=try { parse(wire.view_of(),0)? } catch {
+            Partial {} => {
+                let n=read_stream(stream,mut buf)
+                require(n>0)?
+                wire.push_bytes(buf[0..n.to_u64()])
+                continue
+            },
+            _ => ?
+        }
         require(f.args.len()==3 && f.next==wire.len())?
         return Answer { term:decimal_field(f.args[0])?,ok:text(f.args[1])=="1",hint:decimal_field(f.args[2])? }
     }
@@ -148,7 +167,7 @@ priv fn start_cluster(mut db: Store,config: Options,secret: Vec<u8>) -> u8 needs
     defer System.free_ctx(ctx)
     let j=Journal {file:""}
     j.ready=false
-    j.quorum=Quorum { voters:cfg.voters.clone(),key:peers,ctx }
+    j.quorum=Quorum { voters:cfg.voters.clone(),key:peers,ctx,spin_ns:config.spin_us*1000 }
     j.quorum.links=Vec.filled<Stream>(4,Stream { fd:-1,tls:0 })
     defer { for i in 1..4u64 { close_link(mut j.quorum,i) } }
     open_quorum(mut j.quorum,cfg,node)?

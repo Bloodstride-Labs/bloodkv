@@ -1,0 +1,161 @@
+"""Verified single-connection reads after replicated, durable writes."""
+
+import argparse
+import hashlib
+import itertools
+import json
+import math
+import os
+import platform
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from statistics import median
+
+import redis
+from durable import checked, eventually, reference, voters
+
+
+def cpu_ticks(pids):
+    return sum(
+        sum(
+            map(
+                int,
+                Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[11:13],
+            )
+        )
+        for pid in pids
+    )
+
+
+def measure(home, program, is_voter, count, spin, pin):
+    launch = voters if is_voter else reference
+    options = (
+        {"server_args": ("--read-spin-us", str(spin))} if spin and is_voter else {}
+    )
+    with launch(home, program, **options) as (primary, followers, group):
+        if is_voter:
+            pids = [
+                group.nodes[c.info("replication")["cluster_node"] - 1].pid
+                for c in [primary, *followers]
+            ]
+        else:
+            pids = [c.info("server")["process_id"] for c in [primary, *followers]]
+        assert len(set(pids)) == 3
+        if pin:
+            for pid, cpu in zip(pids, pin[1:]):
+                # Apply the same affinity to every thread of each server.
+                for task in Path(f"/proc/{pid}/task").iterdir():
+                    os.sched_setaffinity(int(task.name), {cpu})
+        rows = [
+            (
+                f"{{durable}}record{i}",
+                bytes([i]) + bytes(range(256))[1:] + bytes(range(256)) * 3,
+            )
+            for i in range(16)
+        ]
+        for k, v in rows:
+            assert checked(primary, ("SET", k, v), not is_voter)
+        if is_voter:
+            index = primary.info("replication")["commit_index"]
+            eventually(
+                lambda: all(
+                    c.info("replication")["commit_index"] >= index for c in followers
+                )
+            )
+        else:
+            for c in followers:
+                c.execute_command("READONLY")
+                for k, v in rows:
+                    assert c.get(k) == v
+        # Each sample includes the client library and a verified TLS round trip.
+        for k, v in rows:
+            assert checked(primary, ("GET", k), not is_voter) == v
+        if pin:
+            os.sched_setaffinity(0, {pin[0]})
+        ticks = cpu_ticks(pids)
+        times = []
+        start = time.perf_counter_ns()
+        for i in range(count):
+            k, expected = rows[i % len(rows)]
+            cmd = ("GET", k)
+            begin = time.perf_counter_ns()
+            actual = checked(primary, cmd, not is_voter)
+            end = time.perf_counter_ns()
+            assert actual == expected, k
+            times.append(end - begin)
+        elapsed = time.perf_counter_ns() - start
+        used_ns = (cpu_ticks(pids) - ticks) * 10**9 // os.sysconf("SC_CLK_TCK")
+        print(
+            "median/p95 us",
+            round(median(times) / 1e3, 1),
+            round(sorted(times)[math.ceil(0.95 * count) - 1] / 1e3, 1),
+            "ops/s",
+            round(count * 1e9 / elapsed),
+            flush=True,
+        )
+        return {"ns": times, "elapsed_ns": elapsed, "server_cpu_ns": used_ns}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    for n in ("engine", "redis", "valkey", "out"):
+        ap.add_argument("--" + n, required=True)
+    ap.add_argument("--rounds", type=int, default=6)
+    ap.add_argument("--count", type=int, default=2048)
+    ap.add_argument("--spin-us", type=int, default=0)
+    ap.add_argument("--pin", action="store_true")
+    args = ap.parse_args()
+    original = os.sched_getaffinity(0)
+    pin = sorted(original)[:4] if args.pin else []
+    if args.pin and len(pin) != 4:
+        ap.error("need four allowed CPUs for --pin")
+    if args.count < 16 or args.rounds < 1 or Path(args.out).exists():
+        ap.error("use fresh output and positive sizes")
+    binaries = {"BloodKV": args.engine, "Redis": args.redis, "Valkey": args.valkey}
+    data = {
+        "versions": {},
+        "rounds": [],
+        "client": redis.__version__,
+        "kernel": platform.release(),
+        "samples": args.count,
+        "cpus": pin,
+        "spin_us": args.spin_us,
+    }
+    for name, binary in binaries.items():
+        binary = Path(binary).resolve()
+        binaries[name] = str(binary)
+        version = subprocess.check_output(
+            [binary, "version" if name == "BloodKV" else "--version"],
+            text=True,
+            stderr=subprocess.STDOUT,
+        ).strip()
+        data["versions"][name] = {
+            "version": version,
+            "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        }
+    orders = list(itertools.permutations(binaries))
+    for r in range(args.rounds):
+        for name in orders[r % len(orders)]:
+            print(r + 1, name, flush=True)
+            with tempfile.TemporaryDirectory() as home:
+                try:
+                    metrics = measure(
+                        home,
+                        binaries[name],
+                        name == "BloodKV",
+                        args.count,
+                        args.spin_us,
+                        pin,
+                    )
+                finally:
+                    os.sched_setaffinity(0, original)
+            data["rounds"].append(dict(round=r + 1, engine=name, **metrics))
+    with open(args.out, "x") as f:
+        json.dump(data, f, separators=(",", ":"))
+        f.write("\n")
+
+
+if __name__ == "__main__":
+    main()
