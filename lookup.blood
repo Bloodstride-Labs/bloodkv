@@ -3,22 +3,37 @@ namespace bloodkv
 // Return the byte after a complete two-bulk GET or zero to defer to the
 // general decoder. A view of the key is valid only for this request.
 priv fn get_frame(db: Store, buf: [u8], at: u64, mut out: std.bytes.Bytes, direct: i32) -> u64 needs { std.sys.Clock, System } {
-    if buf.len()-at<18 { return 0 }
-    if buf[at]!=42 || buf[at+1]!=50 || buf[at+2]!=13 || buf[at+3]!=10 { return 0 }
-    if buf[at+4]!=36 || buf[at+5]!=51 || buf[at+6]!=13 || buf[at+7]!=10 { return 0 }
-    if (buf[at+8]|32)!=103 || (buf[at+9]|32)!=101 || (buf[at+10]|32)!=116 { return 0 }
-    if buf[at+11]!=13 || buf[at+12]!=10 || buf[at+13]!=36 { return 0 }
+    let slice=get_key(buf,at)
+    if slice.begin==0 { return 0 }
+    get_value_frame(db,buf,slice,mut out,direct)
+}
+
+@derive(Copy)
+struct KeyRange { begin: u64 = 0, end: u64 = 0 }
+
+priv fn get_key(buf: [u8], at: u64) -> KeyRange {
+    if buf.len()-at<18 { return KeyRange {} }
+    if buf[at]!=42 || buf[at+1]!=50 || buf[at+2]!=13 || buf[at+3]!=10 { return KeyRange {} }
+    if buf[at+4]!=36 || buf[at+5]!=51 || buf[at+6]!=13 || buf[at+7]!=10 { return KeyRange {} }
+    if (buf[at+8]|32)!=103 || (buf[at+9]|32)!=101 || (buf[at+10]|32)!=116 { return KeyRange {} }
+    if buf[at+11]!=13 || buf[at+12]!=10 || buf[at+13]!=36 { return KeyRange {} }
     let n=0u64
     let pos=at+14
     while pos<buf.len() && buf[pos]>=48 && buf[pos]<=57 {
-        if pos>=at+21 { return 0 }
+        if pos>=at+21 { return KeyRange {} }
         n=n*10+(buf[pos]-48).to_u64()
         pos+=1
     }
-    if pos==at+14 || n>MAX_VALUE || pos+n+4>buf.len() { return 0 }
+    if pos==at+14 || n>MAX_VALUE || pos+n+4>buf.len() { return KeyRange {} }
     let begin=pos+2
     let end=begin+n
-    if buf[pos]!=13 || buf[pos+1]!=10 || buf[end]!=13 || buf[end+1]!=10 { return 0 }
+    if buf[pos]!=13 || buf[pos+1]!=10 || buf[end]!=13 || buf[end+1]!=10 { return KeyRange {} }
+    KeyRange { begin,end }
+}
+
+priv fn get_value_frame(db: Store,buf: [u8],slice: KeyRange,mut out: std.bytes.Bytes, direct: i32) -> u64 needs { std.sys.Clock, System } {
+    let begin=slice.begin
+    let end=slice.end
     // The direct path only claims a whole single frame. A pipeline
     // goes through consume so its replies remain in request order.
     if direct>=0 && end+2!=buf.len() { return 0 }

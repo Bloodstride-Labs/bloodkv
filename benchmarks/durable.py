@@ -140,9 +140,9 @@ loglevel warning
 
 
 @contextmanager
-def voters(home, binary):
+def voters(home, binary, *, server_args=()):
     cluster.server = Path(binary).resolve()
-    group = cluster.Group(home)
+    group = cluster.Group(home, server_args=server_args)
     try:
         for n in range(3):
             group.start(n)
