@@ -1,5 +1,7 @@
 # TCP-only cluster reads
 
+[Measurements on both hosts and raw data](TCP_RESULTS.md) · [Recompute the tables](tcp_stats.py)
+
 This experiment exercises three separate Linux network namespaces per engine plus a client on a private virtual Ethernet bridge. Every server has a separate IP, process and store. There is no external route. The setup uses one physical host and a shared kernel. It does not measure cross-machine, cross-region or WAN performance.
 
 The driver checks that all three processes occupy distinct network namespaces, that their TCP connections use the private subnet, and that no local BloodKV socket is present. BloodKV runs with `--peer-tcp` on every voter. The test aborts on local checks, a term change or fewer new RPC confirmations than timed batches. Redis and Valkey use one slot owner and two replicas, with TLS and append-only storage. Their primary GET does not require a fresh voting majority. The comparison is of application calls with different read and election semantics.

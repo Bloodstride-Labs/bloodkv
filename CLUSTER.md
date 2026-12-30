@@ -118,6 +118,8 @@ For high latency or asymmetric links the leader prefers a responsive caught-up p
 
 Read `INFO replication` to inspect `rpc_read_checks`, `local_read_checks`, `last_rpc_voter`, `pipeline_groups` and `pipeline_gets`. Successful RPC checks count logical barriers, not packets. Groups and GETs count admitted operations, including ones refused when a majority was missing.
 
+[Continuous failover and offline credential rotation](tests/tcp_failover.py) runs with `sudo unshare -n python3 tests/tcp_failover.py` inside a disposable VM. It uses throwaway certificates, suspends four successive leaders with readers active, checks monotone results and rejects the retired certificate and client password after a complete restart. The peer secret is replaced during the outage. This is not a live rotation protocol.
+
 [Pipeline tests](tests/tcp_pipeline.py) include interrupted frames, writes, missing values, a 1,100-command stream and majority loss. [The delayed-voter test](benchmarks/slow_voter.py) uses a private bridge and a network emulator inside disposable namespaces. [Benchmark setup](benchmarks/TCP.md).
 
 ## Read confirmation in 0.8.0
