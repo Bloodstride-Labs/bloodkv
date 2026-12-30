@@ -57,6 +57,7 @@ priv fn execute(mut db: Store,args: Vec<Vec<u8>>,now: i64,mut out: std.bytes.Byt
     if op=="SELECT" && n==2 && text(args[1])=="0" { out.push_str("+OK\r\n");return }
     if op=="COMMAND" && n==1 { out.push_str("*0\r\n");return }
     if op=="CLIENT" && n==4 && text(args[1]).upper()=="SETINFO" { out.push_str("+OK\r\n");return }
+    if op=="MSET" || op=="MSETNX" { batch(mut db,args,now,op=="MSETNX",mut out)?;return }
     if op=="DEL" || op=="EXISTS" {
         require(n>=2)?
         let hits=0i64
@@ -85,6 +86,12 @@ priv fn execute(mut db: Store,args: Vec<Vec<u8>>,now: i64,mut out: std.bytes.Byt
     require(n>=2 && args[1].len()<=65536)?
     let key=args[1]
     let found=present(db,key,now)
+    if op=="GETDEL" {
+        require(n==2)?
+        if found { bulk(mut out,get_value(db,key).bytes) } else { out.push_str("$-1\r\n") }
+        drop_key(mut db,key)
+        return
+    }
     if op=="SET" {
         require(n>=3)?
         let when=0i64

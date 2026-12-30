@@ -1,0 +1,61 @@
+namespace bloodkv
+
+// Key -> last value index. A batch replacing a large value with a small
+// value can release room for a different key in the same command.
+priv fn fits(db: Store, args: Vec<Vec<u8>>, final: Map<Vec<u8>,u64>) -> bool {
+    let total=db.used
+    let count=db.data.len()
+    for k in final.keys() {
+        let index=final.get(k) ?? 0
+        if db.data.index_of_opt(k) is .Some(idx) {
+            total-=db.data.values_view()[idx].bytes.len()
+        } else {
+            total+=k.len()
+            count+=1
+        }
+        total+=args[index].len()
+    }
+    total<=LIMIT && count<=100000
+}
+
+priv fn batch(mut db: Store, args: Vec<Vec<u8>>, now: i64, conditional: bool, mut out: std.bytes.Bytes) fails { Invalid } {
+    require(args.len()>=3 && args.len()%2==1)?
+    let final: Map<Vec<u8>,u64> = Map.new()
+    let i=1u64
+    while i<args.len() {
+        require(args[i].len()<=65536 && args[i+1].len()<=MAX_VALUE)?
+        final.insert(args[i].clone(),i+1)
+        i+=2
+    }
+    let keys=final.keys()
+    if conditional {
+        for key in keys {
+            if present(db,key,now) { integer(mut out,0);return }
+        }
+    }
+    if !fits(db,args,final) {
+        sweep(mut db,now)
+        if !fits(db,args,final) { out.push_str("-OOM store limit reached\r\n");return }
+    }
+    // The event loop is single-threaded. No client can observe the
+    // replacement between validation and publication.
+    for key in keys { drop_key(mut db,key) }
+    for key in keys {
+        let pos=final.get(key) ?? 0
+        db.used+=key.len()+args[pos].len()
+        db.data.insert(key.clone(),Value { bytes:args[pos].clone(),expires:0 })
+    }
+    if conditional { integer(mut out,1) } else { out.push_str("+OK\r\n") }
+}
+
+test "last duplicate wins without double charging payload" {
+    let db=empty("")
+    let k=std.bytes.of_str("k")
+    let args: Vec<Vec<u8>> = [std.bytes.of_str("MSET"),k.clone(),[1,2,3],k.clone(),[0]]
+    let out=std.bytes.Bytes.new()
+    batch(mut db,args,100,false,mut out)?
+    assert db.used==2 && get_value(db,k).bytes[0]==0
+    let before=db.used
+    batch(mut db,args,100,true,mut out)?
+    assert db.used==before && out.to_str()?=="+OK\r\n:0\r\n"
+}
