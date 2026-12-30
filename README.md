@@ -2,13 +2,15 @@
 
 A key-value server and command-line client written in Blood. Use it to exercise Redis-style string commands, local caching, expiry and counters with an existing RESP2 client.
 
-**Experimental 0.10.1 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+**Experimental 0.10.2 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 ## Single TCP reads and storage stalls
 
+Version 0.10.2 protects the previous voter journal prefix on a short append followed by a write error. Affected voters stop and require a restart after space is restored. See [disk exhaustion](CLUSTER.md#disk-exhaustion-in-0102).
+
 Version 0.10.1 measures idle time separately from request processing to adjust TCP wakeups for short bursts, checks every serial GET against a new peer response and waits for delayed durable acknowledgements under a shared deadline. See [the single-read experiment](benchmarks/SERIAL.md) and [the recovery policy](CLUSTER.md#storage-stalls-in-0100). A network round trip to a second voter costs CPU and latency. The earlier pipeline numbers describe a different workload.
 
-On the Ubuntu runner, one outstanding 1 KiB GET over verified TLS used 68.18 µs of server CPU, with p95 of 54.97 µs and p99 of 74.80 µs. Versus 0.9.0 this reduced CPU per GET by 9% and both tail latencies by about 20% in that direct TLS test. Redis and Valkey led all three metrics. The redis-py and WSL2 results show different trade-offs. See [all four measurements](benchmarks/SERIAL.md#measured-results) before choosing a deployment.
+On the Ubuntu runner with 0.10.1, one outstanding 1 KiB GET over verified TLS used 68.18 µs of server CPU, with p95 of 54.97 µs and p99 of 74.80 µs. Versus 0.9.0 this reduced CPU per GET by 9% and both tail latencies by about 20% in that direct TLS test. Redis and Valkey led all three metrics. The redis-py and WSL2 results show different trade-offs. See [all four measurements](benchmarks/SERIAL.md#measured-results) before choosing a deployment.
 
 ## Earlier cluster performance
 
@@ -44,7 +46,7 @@ Download the bloodkv-linux-amd64 artifact from a successful main run, extract it
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./bloodkv_0.10.1_amd64.deb
+sudo apt install ./bloodkv_0.10.2_amd64.deb
 mkdir -m 700 cache-demo
 cd cache-demo
 bloodkv serve --port 6380 --snapshot cache.bkv

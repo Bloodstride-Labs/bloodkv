@@ -2,6 +2,8 @@ namespace bloodkv
 
 extern service System {
     fn io_mode(fd: i32,cmd: u64,@ptr enabled: [i32]) -> i32 = "ioctl"
+    fn resize_file(fd: i32,size: i64) -> i32 = "ftruncate"
+    fn file_offset(fd: i32,offset: i64,whence: i32) -> i64 = "lseek"
     fn data_sync(fd: i32) -> i32 = "fdatasync"
     fn pair(domain: i32, kind: i32, protocol: i32, @ptr mut fds: [i32]) -> i32 = "socketpair"
     fn pid() -> i32 = "getpid"

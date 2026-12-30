@@ -112,6 +112,14 @@ The TCP scheduler measures the gap between completing a response and readiness f
 
 For a longer test with one replica offline, run `python3 tests/degraded.py --count 3072` from a built checkout on a disposable Linux machine. This exercises a delayed follower checkpoint with forced TCP peers and checks rejoin, leader loss and cold recovery. The trace lives in a temporary test directory. Use a separate machine or store for any concurrent load. Never point the fixture at an existing database.
 
+## Disk exhaustion in 0.10.2
+
+If a voter runs out of space after writing part of a new entry, it rolls back only its own incomplete append. The observed file length must match the known starting size plus the exact number of bytes written. The voter tries to sync that rollback and stops without acknowledging the operation. Other voters can progress if a durable majority remains available. With only one functioning voter, clients must reconcile unknown write outcomes after recovery.
+
+Restore space, preserve the current files and restart the failed voter. Check that its commit index catches up before returning it to service. A power cut during the append, a failed rollback, a damaged prefix or a complete record followed by a sync error are separate failure modes. Startup still checks the full journal and refuses incomplete or corrupt records. Never manually trim a voter file or reinitialize an existing member to bypass validation.
+
+Run `sudo unshare -m -n --propagation private bash -ec 'ip link set lo up && python3 tests/space.py'` in a disposable Linux VM with the test dependencies. This fills private 8 MiB tmpfs mounts, exercises one and two unavailable followers and checks recovery after releasing space. It tests allocation failure and process restarts. Use the separate power test to exercise persistence.
+
 ## Storage stalls in 0.10.0
 
 After the leader flushes its own entry it observes all contacted followers together using a single monotonic deadline. For the first 500 ms it collects available acknowledgements. If no voter has confirmed the required prefix, pending requests may continue up to 1.6 seconds total after the local flush. This is below the minimum 2.4-second election interval. It is a response budget, not an end-to-end request timeout. Connecting, transmitting, local storage, catch-up and scheduler delays can take additional time.
