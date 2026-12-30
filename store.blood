@@ -1,6 +1,18 @@
 namespace bloodkv
 
-struct Value { bytes: Vec<u8>, expires: i64 }
+// Keep one copy of every value, already framed as a RESP2 bulk reply.
+// The payload budget excludes the length prefix and terminating CRLF.
+struct Value { wire: std.bytes.Bytes, length: u64, expires: i64 }
+priv fn packed(value: [u8], expires: i64) -> Value {
+    let wire=std.bytes.Bytes.with_capacity(value.len()+16)
+    bulk(mut wire,value)
+    Value { wire,length:value.len(),expires }
+}
+
+priv fn payload(v: Value) -> Vec<u8> {
+    let end=v.wire.len()-2
+    v.wire.view_range(end-v.length,end).to_vec()
+}
 struct Store { data: Map<Vec<u8>,Value>, used: u64, file: str, dirty: bool, saved: i64 }
 pub const LIMIT: u64 = 33554432
 
@@ -12,7 +24,7 @@ priv fn present(db: Store, key: Vec<u8>, now: i64) -> bool {
 priv fn drop_key(mut db: Store, key: Vec<u8>) {
     if db.data.remove(key.clone()) is .Some(value) {
         db.dirty=true
-        db.used-=key.len()+value.bytes.len()
+        db.used-=key.len()+value.length
     }
 }
 priv fn sweep(mut db: Store, now: i64) {
@@ -25,15 +37,15 @@ priv fn put(mut db: Store,key: Vec<u8>,value: Vec<u8>,expires: i64,now: i64) -> 
     // for an overwrite in a full store.
     for pass in 0..2u64 {
         if db.data.index_of_opt(key) is .Some(idx) {
-            let total=db.used-db.data.values_view()[idx].bytes.len()+value.len()
+            let total=db.used-db.data.values_view()[idx].length+value.len()
             if total<=LIMIT {
-                db.data.with_value_mut(idx) { mut item => item.bytes=value.clone();item.expires=expires }
+                db.data.with_value_mut(idx) { mut item => item=packed(value,expires) }
                 db.used=total
                 db.dirty=true
                 return true
             }
         } else if db.data.len()<100000 && db.used+key.len()+value.len()<=LIMIT {
-            db.data.insert(key.clone(),Value { bytes:value.clone(),expires })
+            db.data.insert(key.clone(),packed(value,expires))
             db.used+=key.len()+value.len()
             db.dirty=true
             return true
@@ -43,7 +55,7 @@ priv fn put(mut db: Store,key: Vec<u8>,value: Vec<u8>,expires: i64,now: i64) -> 
     false
 }
 priv fn get_value(db: Store,key: Vec<u8>) -> Value {
-    db.data.get(key) ?? Value { bytes:[],expires:0 }
+    db.data.get(key) ?? packed(b"",0)
 }
 priv fn number(bytes: [u8]) -> i64 fails { Invalid } {
     let s=text(bytes)
@@ -80,7 +92,7 @@ priv fn execute(mut db: Store,args: Vec<Vec<u8>>,now: i64,mut out: std.bytes.Byt
     if op=="GET" {
         require(n==2)?
         if db.data.get_view(args[1]) is .Some(v) {
-            if v.expires==0 || v.expires>now { bulk(mut out,v.bytes);return }
+            if v.expires==0 || v.expires>now { out.push_bytes(v.wire.view_of());return }
         }
         out.push_str("$-1\r\n")
         return
@@ -92,8 +104,8 @@ priv fn execute(mut db: Store,args: Vec<Vec<u8>>,now: i64,mut out: std.bytes.Byt
         for i in 1..n {
             if db.data.get_view(args[i]) is .Some(value) {
                 if value.expires==0 || value.expires>now {
-                    require(reply.len()+value.bytes.len()+32<=MAX_REPLY)?
-                    bulk(mut reply,value.bytes)
+                    require(reply.len()+value.length+32<=MAX_REPLY)?
+                    reply.push_bytes(value.wire.view_of())
                     continue
                 }
             }
@@ -107,7 +119,7 @@ priv fn execute(mut db: Store,args: Vec<Vec<u8>>,now: i64,mut out: std.bytes.Byt
     let found=(op!="SET" || n>3) && present(db,key,now)
     if op=="GETDEL" {
         require(n==2)?
-        if found { bulk(mut out,get_value(db,key).bytes) } else { out.push_str("$-1\r\n") }
+        if found { out.push_bytes(get_value(db,key).wire.view_of()) } else { out.push_str("$-1\r\n") }
         drop_key(mut db,key)
         return
     }
@@ -135,11 +147,16 @@ priv fn execute(mut db: Store,args: Vec<Vec<u8>>,now: i64,mut out: std.bytes.Byt
         else { out.push_str("-OOM store limit reached\r\n") }
         return
     }
-    if op=="INCR" || op=="DECR" || op=="INCRBY" {
-        require((op=="INCRBY" && n==3)||(op!="INCRBY" && n==2))?
-        let delta=if op=="INCRBY" { number(args[2])? } else if op=="INCR" { 1i64 } else { -1i64 }
-        let old=if found { get_value(db,key) } else { Value { bytes:std.bytes.of_str("0"),expires:0 } }
-        let num=number(old.bytes)?
+    if op=="INCR" || op=="DECR" || op=="INCRBY" || op=="DECRBY" {
+        let explicit=op=="INCRBY" || op=="DECRBY"
+        require((explicit && n==3)||(!explicit && n==2))?
+        let delta=if explicit { number(args[2])? } else if op=="INCR" { 1i64 } else { -1i64 }
+        if op=="DECRBY" {
+            require(delta>= -9223372036854775807i64)?
+            delta= -delta
+        }
+        let old=if found { get_value(db,key) } else { packed(b"0",0) }
+        let num=number(payload(old))?
         let max=9223372036854775807i64
         let min= -max-1
         require((delta<=0 || num<=max-delta) && (delta>=0 || num>=min-delta))?
@@ -164,11 +181,11 @@ priv fn execute(mut db: Store,args: Vec<Vec<u8>>,now: i64,mut out: std.bytes.Byt
         let value=get_value(db,key)
         if op=="PERSIST" {
             if value.expires==0 { integer(mut out,0);return }
-            require(put(mut db,key,value.bytes,0,now))?
+            require(put(mut db,key,payload(value),0,now))?
         } else if delta<=0 { drop_key(mut db,key) }
         else {
             let ms=if op=="EXPIRE" { delta*1000 } else { delta }
-            require(put(mut db,key,value.bytes,now+ms,now))?
+            require(put(mut db,key,payload(value),now+ms,now))?
         }
         integer(mut out,1)
         return

@@ -1,0 +1,164 @@
+namespace bloodkv
+
+// Replication is a private BloodKV protocol over authenticated TLS.
+// A separate receiver process fetches a complete, bounded suffix before
+// waking the serving process. Network delays never block local reads.
+struct Replication {
+    source: str = ""
+    export_log: bool = false
+    ca: str = ""
+    name: str = "localhost"
+}
+
+priv fn sync_reply(j: Journal, args: Vec<Vec<u8>>, mut out: std.bytes.Bytes) needs { System } fails { Invalid } {
+    require(args.len()==3 && j.fd>=0)?
+    let offset=std.text.parse_u64(text(args[2])) ?? (LOG_MAX+1)
+    require(offset<=LOG_MAX)?
+    let start=if text(args[1])==j.id && offset<=j.size { offset } else { 0u64 }
+    let n=if j.size-start>262144 { 262144u64 } else { j.size-start }
+    let block=Vec.filled<u8>(n,0)
+    if n>0 { require(System.pread(j.fd,mut block,n,start.to_i64())==n.to_i64())? }
+    request(mut out,[std.bytes.of_str(j.id),std.bytes.of_str("$start"),std.bytes.of_str("${j.size}"),block])
+}
+
+priv fn fetch(stream: Stream, id: str, offset: u64) -> Frame needs { System } fails { Invalid } {
+    let wire=std.bytes.Bytes.new()
+    request(mut wire,[std.bytes.of_str("BKV.SYNC"),std.bytes.of_str(id),std.bytes.of_str("$offset")])
+    send_all(stream,wire.view_of())?
+    wire.clear()
+    let buf=Vec.filled<u8>(16384,0)
+    loop {
+        let n=read_stream(stream,mut buf)
+        require(n>0 && wire.len()+n.to_u64()<=MAX_FRAME)?
+        wire.push_bytes(buf[0..n.to_u64()])
+        let f=try { parse(wire.view_of(),0)? } catch { Partial {} => continue, _ => ? }
+        require(f.args.len()==4 && f.next==wire.len())?
+        return f
+    }
+}
+
+priv fn deliver(fd: i32, op: u8, data: [u8]) needs { System } fails { Invalid } {
+    let header=std.bytes.Bytes.new()
+    header.push_byte(op)
+    header.push_u32_le(data.len().to_u32())
+    send(fd,header.view_of())?
+    send(fd,data)?
+    let ack=Vec.filled<u8>(1,0)
+    require(System.read(fd,mut ack,1)==1 && ack[0]==43)?
+}
+
+struct Cursor { id: str, offset: u64 }
+
+priv fn receive_stream(fd: i32, stream: Stream, mut cursor: Cursor) needs { System } fails { Invalid } {
+    let initial=true
+    loop {
+        let first=fetch(stream,cursor.id,cursor.offset)?
+        let id=text(first.args[0])
+        let start=std.text.parse_u64(text(first.args[1])) ?? (LOG_MAX+1)
+        let end=std.text.parse_u64(text(first.args[2])) ?? (LOG_MAX+1)
+        require(end>=HEADER && end<=LOG_MAX && start<=end && id.len()==32)?
+        require(start==0 || (id==cursor.id && start==cursor.offset))?
+        let payload=std.bytes.Bytes.new()
+        payload.push_bytes(first.args[3])
+        while start+payload.len()<end {
+            let pos=start+payload.len()
+            let next=fetch(stream,id,pos)?
+            require(text(next.args[0])==id && text(next.args[1])=="$pos" && !next.args[3].is_empty())?
+            // Freeze the target at the first observed committed boundary.
+            let count=if next.args[3].len()>end-pos { end-pos } else { next.args[3].len() }
+            payload.push_bytes(next.args[3][0..count])
+        }
+        require(start+payload.len()==end)?
+        if start==0 {
+            require(read_header(payload.view_of())?==id)?
+            deliver(fd,82,payload.view_of())?
+        } else if payload.len()>0 { deliver(fd,65,payload.view_of())? }
+        else if initial { deliver(fd,85,b"")? }
+        cursor.id=id.clone()
+        cursor.offset=end
+        initial=false
+        let _=System.pause_us(150000)
+    }
+}
+
+priv fn replicate(config: Replication, secret: Vec<u8>, j: Journal) -> i32 needs { System, std.sys.Fs } fails { Invalid } {
+    if config.source.is_empty() { return -1 }
+    let parts=config.source.split(":")
+    require(parts.len()==2 && !config.ca.is_empty() && !config.name.is_empty())?
+    let host=ipv4(parts[0])?
+    let port=std.text.parse_u64(parts[1]) ?? 0
+    require(host!=0 && port>0 && port<=65535)?
+    let ctx=context(Transport { ca:config.ca.clone(),name:config.name.clone() },false)?
+    defer System.free_ctx(ctx)
+    let pair=Vec.filled<i32>(2,0)
+    require(System.pair(1,0x80001,0,mut pair)==0)?
+    let parent=System.pid()
+    let child=System.fork()
+    require(child>=0)?
+    if child>0 {
+        let _=System.close(pair[1])
+        return pair[0]
+    }
+    let pipe=pair[1]
+    if System.prctl(1,9,0,0,0)!=0 || System.parent()!=parent { System.halt(1) }
+    if pipe>3 { let _=System.close_range(3,(pipe-1).to_u32(),0) }
+    let _=System.close_range((pipe+1).to_u32(),4294967295,0)
+    let cursor=Cursor { id:j.id.clone(),offset:j.size }
+    loop {
+        try {
+            let stream=outbound(port,host,ctx,config.name)?
+            defer disconnect(stream)
+            login(stream,secret)?
+            receive_stream(pipe,stream,mut cursor)?
+        } catch { Invalid {} => {
+            let ok=try { deliver(pipe,68,b"")?;true } catch { Invalid {} => false }
+            if !ok { System.halt(1);return -1 }
+        } }
+        let _=System.pause_us(500000)
+    }
+}
+
+priv fn exact(fd: i32, size: u64) -> Vec<u8> needs { System } fails { Invalid } {
+    require(size<=LOG_MAX)?
+    let data=Vec.filled<u8>(size,0)
+    let pos=0u64
+    while pos<size {
+        let n=System.read(fd,mut data[pos..size],size-pos)
+        require(n>0)?
+        pos+=n.to_u64()
+    }
+    data
+}
+
+priv fn apply_replication(fd: i32, mut db: Store, mut j: Journal, now: i64) needs { System, std.sys.Fs } fails { Invalid } {
+    let header=exact(fd,5)?
+    let payload=exact(fd,u32le(header,1).to_u64())?
+    let op=header[0]
+    if op==82 {
+        let id=read_header(payload)?
+        let next=empty("")
+        let chain=replay(mut next,payload,HEADER,checksum(0,payload[0..HEADER]),now)?
+        replace_log(mut j,id,payload,chain)?
+        db=move next
+    } else if op==65 {
+        let chain=replay(mut db,payload,0,j.chain,now)?
+        append_record(mut j,payload,chain)?
+    } else { require(op==68 || op==85)? }
+    j.connected=op!=68
+    if j.connected { j.ready=true }
+    send(fd,b"+")?
+}
+
+priv fn source_guard(config: Options) needs { System, std.sys.Fs } fails { Invalid } {
+    let source=config.replication.source
+    let marker="${config.aof}.source"
+    let exists=try { std.sys.Fs.exists(marker)? } catch { _ => fail Invalid {} }
+    if exists {
+        let stored=try { std.sys.Fs.read_text(marker)? } catch { _ => fail Invalid {} }
+        require(!source.is_empty() && stored==source)?
+    } else if !source.is_empty() {
+        let used=try { std.sys.Fs.exists(config.aof)? } catch { _ => fail Invalid {} }
+        require(!used)?
+        try { std.sys.Fs.write_durable(marker,std.bytes.of_str(source),.Stable)? } catch { _ => fail Invalid {} }
+    }
+}

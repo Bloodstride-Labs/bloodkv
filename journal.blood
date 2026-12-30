@@ -1,0 +1,226 @@
+namespace bloodkv
+
+// One length-delimited, chained CRC32 record per applied mutation. Changes
+// encode the resulting bytes and absolute deadline, never relative EX/PX,
+// authentication requests or commands to be executed during recovery.
+pub const LOG_MAX: u64 = 100663296
+pub const HEADER: u64 = 38
+struct Journal {
+    connected: bool = false
+    ready: bool = true
+    file: str
+    id: str = ""
+    size: u64 = 0
+    chain: u32 = 0
+    fd: i32 = -1
+}
+
+priv fn checksum(seed: u32, data: [u8]) -> u32 needs { System } {
+    System.crc(seed.to_u64(),data,data.len().to_u32()).to_u32()
+}
+priv fn u32le(data: [u8], at: u64) -> u32 {
+    let value=0u32
+    for i in 0..4u64 { value=(value<<8)|data[at+3-i].to_u32() }
+    value
+}
+priv fn generation() -> str needs { System } fails { Invalid } {
+    let raw=Vec.filled<u8>(16,0)
+    require(System.entropy(mut raw,16,0)==16)?
+    let alphabet="0123456789abcdef"
+    let id=""
+    for b in raw {
+        let hi=(b>>4).to_u64()
+        let lo=(b&15).to_u64()
+        id.push(alphabet[hi..hi+1])
+        id.push(alphabet[lo..lo+1])
+    }
+    id
+}
+
+priv fn encode_key(db: Store, key: Vec<u8>, mut body: std.bytes.Bytes) {
+    if db.data.get_view(key) is .Some(v) {
+        request(mut body,[key.clone(),payload(v),std.bytes.of_str("${v.expires}")])
+    } else { request(mut body,[key.clone()]) }
+}
+
+priv fn frame_record(mut wire: std.bytes.Bytes, data: [u8], prior: u32) -> u32 needs { System } fails { Invalid } {
+    require(data.len()>0 && data.len()<=2097152)?
+    let crc=checksum(prior,data)
+    wire.push_u32_le(data.len().to_u32())
+    wire.push_u32_le(crc)
+    wire.push_bytes(data)
+    crc
+}
+
+priv fn replay_batch(mut db: Store, payload: [u8], now: i64) fails { Invalid, Partial } {
+    let records=Vec.new<Frame>()
+    let at=0u64
+    while at<payload.len() {
+        let f=parse(payload,at)?
+        require(records.len()<128 && (f.args.len()==1 || f.args.len()==3) && f.args[0].len()<=65536)?
+        at=f.next
+        records.push(move f)
+    }
+    require(!records.is_empty())?
+    // A replacement later in this same MSET may release space needed
+    // by an earlier key. Free all affected keys first.
+    for f in records { drop_key(mut db,f.args[0]) }
+    for f in records {
+        if f.args.len()==3 {
+            let t=number(f.args[2])?
+            require(t>=0)?
+            if t==0 || t>now { require(put(mut db,f.args[0],f.args[1],t,now))? }
+        }
+    }
+}
+
+priv fn replay(mut db: Store, input: [u8], start: u64, seed: u32, now: i64) -> u32 needs { System } fails { Invalid } {
+    let pos=start
+    let chain=seed
+    while pos<input.len() {
+        require(pos+8<=input.len())?
+        let n=u32le(input,pos).to_u64()
+        let expected=u32le(input,pos+4)
+        pos+=8
+        require(n>0 && n<=2097152 && pos+n<=input.len())?
+        let body=input[pos..pos+n]
+        chain=checksum(chain,body)
+        require(chain==expected)?
+        try { replay_batch(mut db,body,now)? } catch { Partial {} => fail Invalid {}, _ => ? }
+        pos+=n
+    }
+    db.dirty=false
+    chain
+}
+
+priv fn read_header(input: [u8]) -> str fails { Invalid } {
+    require(input.len()>=HEADER && input.len()<=LOG_MAX && text(input[0..5])=="BKA1\n" && input[37]==10)?
+    for i in 5..37u64 {
+        let b=input[i]
+        require((b>=48 && b<=57)||(b>=97 && b<=102))?
+    }
+    text(input[5..37])
+}
+
+priv fn reopen(mut j: Journal) needs { System } fails { Invalid } {
+    let fd=System.open(z(j.file),0xa0402,0)
+    require(fd>=0)?
+    if j.fd>=0 { let _=System.close(j.fd) }
+    j.fd=fd
+}
+
+priv fn replace_log(mut j: Journal, id: str, data: [u8], chain: u32) needs { System, std.sys.Fs } fails { Invalid } {
+    let next="${j.file}.${generation()?}.rewrite"
+    require(data.len()<=LOG_MAX)?
+    try {
+        std.sys.Fs.write_durable(next,data,.Stable)?
+        std.sys.Fs.rename(next,j.file)?
+    } catch { std.sys.IoError { .. } => fail Invalid {} }
+    let dir=System.open(z("."),0x90000,0)
+    require(dir>=0)?
+    defer { let _=System.close(dir) }
+    require(System.sync(dir)==0)?
+    reopen(mut j)?
+    j.id=id.clone()
+    j.size=data.len()
+    j.chain=chain
+}
+
+priv fn compact(db: Store, mut j: Journal, now: i64) needs { System, std.sys.Fs } fails { Invalid } {
+    let id=generation()?
+    let wire=std.bytes.Bytes.new()
+    wire.push_str("BKA1\n$id\n")
+    let chain=checksum(0,wire.view_of())
+    let body=std.bytes.Bytes.new()
+    for key in db.data.keys() {
+        if !present(db,key,now) { continue }
+        body.clear()
+        encode_key(db,key,mut body)
+        chain=frame_record(mut wire,body.view_of(),chain)?
+    }
+    replace_log(mut j,id,wire.view_of(),chain)?
+}
+
+priv fn load_journal(mut db: Store, mut j: Journal, now: i64) needs { System, std.sys.Fs } fails { Invalid } {
+    if !try { std.sys.Fs.exists(j.file)? } catch { _ => fail Invalid {} } {
+        compact(db,mut j,now)?
+        return
+    }
+    let meta=try { std.sys.Fs.lstat(j.file)? } catch { _ => fail Invalid {} }
+    require(meta.kind is .File && meta.len<=LOG_MAX && (meta.mode&63)==0)?
+    let data=try { std.sys.Fs.read(j.file)? } catch { _ => fail Invalid {} }
+    j.id=read_header(data)?
+    j.size=data.len()
+    j.chain=replay(mut db,data,HEADER,checksum(0,data[0..HEADER]),now)?
+    reopen(mut j)?
+}
+
+priv fn append_record(mut j: Journal, wire: [u8], chain: u32) needs { System } fails { Invalid } {
+    require(j.fd>=0 && j.size+wire.len()<=LOG_MAX)?
+    let pos=0u64
+    while pos<wire.len() {
+        let n=System.write(j.fd,wire[pos..wire.len()],wire.len()-pos)
+        require(n>0)?
+        pos+=n.to_u64()
+    }
+    require(System.sync(j.fd)==0)?
+    j.size+=wire.len()
+    j.chain=chain
+}
+
+priv fn persist_change(db: Store, mut j: Journal, args: Vec<Vec<u8>>, now: i64) needs { System, std.sys.Fs } fails { Invalid } {
+    let op=text(args[0]).upper()
+    let step=if op=="MSET" || op=="MSETNX" { 2u64 } else { 1u64 }
+    let end=if step==2 || op=="DEL" { args.len() } else { 2u64 }
+    require(end<=args.len())?
+    let keys=Vec.new<Vec<u8>>()
+    let body=std.bytes.Bytes.new()
+    let i=1u64
+    while i<end {
+        if !keys.contains(args[i]) {
+            keys.push(args[i].clone())
+            encode_key(db,args[i],mut body)
+        }
+        i+=step
+    }
+    let wire=std.bytes.Bytes.new()
+    let chain=frame_record(mut wire,body.view_of(),j.chain)?
+    if j.size+wire.len()>LOG_MAX {
+        // Includes the just-applied mutation.
+        compact(db,mut j,now)?
+    } else { append_record(mut j,wire.view_of(),chain)? }
+}
+
+// Recovery is deliberately offline. Never modify the source or replace
+// an existing destination. Only an incomplete final record may be lost.
+priv fn recover_aof(input: str, output: str, now: i64) needs { System, std.sys.Fs, std.sys.Stdio } fails { Invalid } {
+    let _=System.mask(63)
+    for name in [input.clone(),output.clone()] {
+        require(!name.is_empty() && !name.starts_with(".") && !name.contains("/"))?
+    }
+    let guard=System.open(z("$input.lock"),0xa0042,384)
+    require(guard>=0)?
+    defer { let _=System.close(guard) }
+    require(System.lock(guard,6)==0)?
+    let meta=try { std.sys.Fs.lstat(input)? } catch { _ => fail Invalid {} }
+    require(meta.kind is .File && meta.len<=LOG_MAX)?
+    let raw=try { std.sys.Fs.read(input)? } catch { _ => fail Invalid {} }
+    let _=read_header(raw)?
+    let pos=HEADER
+    while pos+8<=raw.len() {
+        let n=u32le(raw,pos).to_u64()
+        require(n>0 && n<=2097152)?
+        if pos+8+n>raw.len() { break }
+        pos+=8+n
+    }
+    require(pos<raw.len())?
+    let db=empty("")
+    let _=replay(mut db,raw[0..pos],HEADER,checksum(0,raw[0..HEADER]),now)?
+    let fd=System.open(z(output),0xa00c1,384)
+    require(fd>=0)?
+    let _=System.close(fd)
+    let result=Journal { file:output.clone() }
+    compact(db,mut result,now)?
+    let _=System.close(result.fd)
+    std.sys.Stdio.eprintln("Recovered $pos complete bytes into a new journal. Source unchanged.")
+}
