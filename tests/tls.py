@@ -22,7 +22,7 @@ def port():
         return sock.getsockname()[1]
 
 
-def keys(home):
+def keys(home, hosts=()):
     for name in ["localhost", "unrelated"]:
         subprocess.run(
             [
@@ -41,7 +41,9 @@ def keys(home):
                 "-subj",
                 "/CN=" + name,
                 "-addext",
-                "subjectAltName=DNS:" + name,
+                "subjectAltName=DNS:"
+                + name
+                + ("".join(",IP:" + h for h in hosts) if name == "localhost" else ""),
             ],
             cwd=home,
             check=True,
@@ -54,9 +56,9 @@ def keys(home):
     return secret
 
 
-def client(home, p, secret):
+def client(home, p, secret, *, host="localhost"):
     return redis.Redis(
-        host="localhost",
+        host=host,
         port=p,
         password=secret,
         ssl=True,

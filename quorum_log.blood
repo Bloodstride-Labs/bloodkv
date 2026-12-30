@@ -26,6 +26,11 @@ struct Quorum {
     advertised: bool = false
     confirmed_here: bool = false
     local_checks: u64 = 0
+    rpc_checks: u64 = 0
+    last_rpc_voter: u64 = 0
+    probe_latency: Vec<u64> = [0,0,0,0]
+    pipeline_gets: u64 = 0
+    pipeline_groups: u64 = 0
     observations: Vec<Observation> = []
     previous_read: u64 = 0
     hot: bool = false

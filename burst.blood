@@ -8,7 +8,7 @@ priv fn close_reads(previous: u64, now: u64) -> bool {
 
 priv fn vote_window(q: Quorum) -> u64 needs { std.sys.Clock } {
     if !q.adaptive { return q.spin_ns }
-    if close_reads(q.previous_read,std.sys.Clock.now()) { return 200000 }
+    if close_reads(q.previous_read,std.sys.Clock.now()) { return 95000 }
     0
 }
 
@@ -28,6 +28,9 @@ priv fn poll_burst(mut q: Quorum,mut events: [i32],total: u64) -> i32 needs { Sy
         if !close_reads(previous,now) { return 0 }
         let spacing=now-previous
         window=burst_budget(spacing)
+        // Do not spend a core polling between distant TCP operations.
+        // An interactive burst can still use a prompt wakeup on both ends.
+        if !q.local && spacing>=350000 { return 0 }
         // Sleep through the start of a gap. The descriptor set includes
         // every connection and the listener, so input can wake us early.
         if q.leader!=q.disk.node {

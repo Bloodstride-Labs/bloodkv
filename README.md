@@ -2,11 +2,15 @@
 
 A key-value server and command-line client written in Blood. Use it to exercise Redis-style string commands, local caching, expiry and counters with an existing RESP2 client.
 
-**Experimental 0.8.0 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+**Experimental 0.9.0 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 ## Cluster performance
 
-On a [separate Ubuntu runner](benchmarks/HOSTED.md), default BloodKV used 16.02 µs of server CPU per GET with a p95 of 52.16 µs and a p99 of 60.67 µs across 102,400 interleaved reads. All three figures were lower than Redis 8.12.2 and Valkey 9.2.2 in both runner layouts. These clusters placed all voters on one host.
+BloodKV 0.9.0 groups complete, adjacent GETs already received from a TCP client. A pipeline can share one new majority check without changing the reply order. A serial request still needs its own confirmation. [Run the TCP comparison](benchmarks/TCP.md) and see [read grouping and follower selection](CLUSTER.md#tcp-reads-in-090) for the boundaries. Add `--peer-tcp` to each server to force TCP even for a local cluster.
+
+### Earlier co-located measurements
+
+On a [separate Ubuntu runner](benchmarks/HOSTED.md), default BloodKV 0.8.0 used 16.02 µs of server CPU per GET with a p95 of 52.16 µs and a p99 of 60.67 µs across 102,400 interleaved reads. All three figures were lower than Redis 8.12.2 and Valkey 9.2.2 in both runner layouts. These clusters placed all voters on one host.
 
 [WSL2 measurements](benchmarks/LOCAL.md) show why host and test layout matter. The default used 71–79% less CPU per GET than 0.7.0 there. Its interleaved CPU per GET, p95 and p99 were lower than both references, but in the fresh-cluster run tail latency was higher than both and Redis used less CPU per GET.
 
@@ -32,7 +36,7 @@ Download the bloodkv-linux-amd64 artifact from a successful main run, extract it
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./bloodkv_0.8.0_amd64.deb
+sudo apt install ./bloodkv_0.9.0_amd64.deb
 mkdir -m 700 cache-demo
 cd cache-demo
 bloodkv serve --port 6380 --snapshot cache.bkv
