@@ -1,5 +1,7 @@
 # Single-client GET with a fresh majority
 
+These are historical measurements for 0.6.0. To reproduce them use the 0.6.0 source at commit db9ef12. See [the current default](ADAPTIVE.md) for 0.7.0.
+
 This test isolates the client read from the write benchmarks in [DURABLE.md](DURABLE.md). The client uses one existing TLS connection and one outstanding operation at a time. A GET on the leader still requires a new voter response. The Redis and Valkey primary reads are local. The three engines use different consistency protocols.
 
 ## Results on four assigned vCPUs

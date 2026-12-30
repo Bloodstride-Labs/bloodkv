@@ -94,6 +94,7 @@ priv fn client(config: Options,args: Vec<str>,offset: u64,secret: Vec<u8>) -> u8
 
 struct Options {
     spin_us: u64 = 0
+    fixed_spin: bool = false
     cluster: str = ""
     node: u64 = 0
     peer_file: str = ""
@@ -137,7 +138,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
             std.sys.Stdio.eprintln("bloodkv-cli [--host IPV4] [-p 6380] [--tls-ca PEM --tls-name DNS] [--password-file FILE] COMMAND [ARG ...]")
             std.sys.Stdio.eprintln("bloodkv recover-aof INPUT NEWFILE")
             std.sys.Stdio.eprintln("bloodkv init-cluster FILE NODE or bloodkv migrate-cluster FILE NODE")
-            std.sys.Stdio.eprintln("bloodkv serve --cluster FILE --node N [--read-spin-us 1..500] --peer-key-file FILE --peer-ca CA --tls-cert PEM --tls-key PEM --password-file FILE")
+            std.sys.Stdio.eprintln("bloodkv serve --cluster FILE --node N [--read-spin-us 0..500] --peer-key-file FILE --peer-ca CA --tls-cert PEM --tls-key PEM --password-file FILE")
             std.sys.Stdio.eprintln("bloodkv-cli --cluster FILE --tls-ca CA --password-file FILE COMMAND [ARG ...]")
             return 0
         }
@@ -151,9 +152,10 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
             require(!args[at+1].is_empty())?
             config.cluster=args[at+1].clone()
         } else if args[at]=="--read-spin-us" && server {
-            require(config.spin_us==0)?
-            config.spin_us=std.text.parse_u64(args[at+1]) ?? 0
-            require(config.spin_us>0 && config.spin_us<=500)?
+            require(!config.fixed_spin)?
+            config.fixed_spin=true
+            config.spin_us=std.text.parse_u64(args[at+1]) ?? 501
+            require(config.spin_us<=500)?
         } else if args[at]=="--node" && server {
             config.node=std.text.parse_u64(args[at+1]) ?? 0
             require(config.node>=1 && config.node<=3)?
@@ -239,13 +241,13 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
         let home=empty("")
         return start_cluster(mut home,config,secret)?
     }
-    require(config.spin_us==0 && config.node==0 && config.peer_file.is_empty() && config.peer_ca.is_empty())?
+    require(!config.fixed_spin && config.node==0 && config.peer_file.is_empty() && config.peer_ca.is_empty())?
     if server && (std.sys.Fs.exists("quorum/state") ?? false) {
         std.sys.Stdio.eprintln("This data directory belongs to a cluster. Specify --cluster and --node.")
         return 2
     }
     if !server {
-        if args.len()==1 && args[0]=="version" { std.sys.Stdio.eprintln("bloodkv 0.6.0");return 0 }
+        if args.len()==1 && args[0]=="version" { std.sys.Stdio.eprintln("bloodkv 0.7.0");return 0 }
         return client(config,args,at,secret)?
     }
     require(at==args.len())?

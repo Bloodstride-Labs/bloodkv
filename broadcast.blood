@@ -76,7 +76,7 @@ priv fn read_quorum(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.Clo
             if to==q.disk.node || q.next[to]!=last+1 { continue }
             if q.retry[to]>std.sys.Clock.now() { continue }
             let answer=if q.links[to].fd>=0 && prior==term && q.applied==last {
-                try { probe_vote(q.links[to],q.probe,q.spin_ns)? } catch { Invalid {} => {
+                try { probe_vote(q.links[to],q.probe,vote_window(q))? } catch { Invalid {} => {
                     close_link(mut q,to)
                     q.retry[to]=std.sys.Clock.now()+400000000
                     continue

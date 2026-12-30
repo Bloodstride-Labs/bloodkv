@@ -1,0 +1,44 @@
+{
+  "default": {
+    "idle": {
+      "seconds": 10.009110423998209,
+      "reads": 0,
+      "cpu_seconds": 0.09,
+      "cores": 0.008991808081586622
+    },
+    "sparse": {
+      "seconds": 10.00681738899948,
+      "reads": 868,
+      "cpu_seconds": 0.41,
+      "cores": 0.04097206774760515
+    }
+  },
+  "blocking": {
+    "idle": {
+      "seconds": 10.007047744999,
+      "reads": 0,
+      "cpu_seconds": 0.08,
+      "cores": 0.007994365774859007
+    },
+    "sparse": {
+      "seconds": 10.00404800600154,
+      "reads": 869,
+      "cpu_seconds": 0.4,
+      "cores": 0.03998381452788267
+    }
+  },
+  "fixed": {
+    "idle": {
+      "seconds": 10.000878585000464,
+      "reads": 0,
+      "cpu_seconds": 0.11,
+      "cores": 0.010999033641402306
+    },
+    "sparse": {
+      "seconds": 10.00705478799864,
+      "reads": 863,
+      "cpu_seconds": 1.32,
+      "cores": 0.13190694244854767
+    }
+  }
+}

@@ -1,5 +1,6 @@
 """Run inside a NEW, empty network namespace on a disposable Linux test VM."""
 
+import argparse
 import json
 import os
 import secrets
@@ -39,7 +40,7 @@ def eventually(fn, timeout=18):
     raise TimeoutError("cluster did not converge")
 
 
-def check():
+def check(hold):
     if os.getuid() != 0 or [obj["ifname"] for obj in json.loads(ip("-j", "link"))] != [
         "lo"
     ]:
@@ -70,7 +71,7 @@ def check():
         )
         handles = []
         for n, host in enumerate(hosts):
-            handle = subprocess.Popen(["unshare", "-n", "sleep", "150"])
+            handle = subprocess.Popen(["unshare", "-n", "sleep", str(240 + 2 * hold)])
             procs.callback(stop, handle)
             handles.append(handle)
             outer = f"veth{n}"
@@ -177,6 +178,63 @@ def check():
             "Live minority rejected reads and writes. Reconnected voter followed the new leader."
         )
 
+        for inbound in (False, True):
+            first = leader()[0]
+            others = set(range(3)) - {first}
+            expected = routed("GET", "ledger")
+            assert direct(first, "GET", "ledger").stdout.strip() == expected
+            dropped = []
+            try:
+                # Blackhole only one direction of peer traffic. Client
+                # access within each isolated namespace remains available.
+                for other in others:
+                    src, dst = (other, first) if inbound else (first, other)
+                    route = ("blackhole", hosts[dst] + "/32")
+                    shell(*inside(handles[src], "ip", "route", "add", *route))
+                    dropped.append((src, route))
+                assert direct(first, "GET", "ledger").returncode != 0
+                eventually(
+                    lambda first=first: len(leader()) == 1 and first not in leader(), 35
+                )
+                current = leader()[0]
+                assert direct(current, "GET", "ledger").stdout.strip() == expected
+                end = time.monotonic() + hold
+                writes = 0
+                while time.monotonic() < end or writes < 2:
+                    expected = f"ledger-{inbound}-{writes}"
+                    reply = direct(current, "SET", "ledger", expected)
+                    assert reply.returncode == 0 and reply.stdout.strip() == "OK", reply
+                    assert direct(current, "GET", "ledger").stdout.strip() == expected
+                    assert direct(first, "GET", "ledger").returncode != 0
+                    assert direct(first, "SET", "ledger", "stale").returncode != 0
+                    writes += 1
+                    time.sleep(0.15)
+            finally:
+                for src, route in dropped:
+                    shell(*inside(handles[src], "ip", "route", "del", *route))
+            eventually(
+                lambda current=current: all(
+                    f"leader_id:{current + 1}"
+                    in direct(i, "INFO", "replication").stdout
+                    for i in range(3)
+                ),
+                30,
+            )
+            assert routed("GET", "ledger") == expected
+            print(
+                "One-way isolation",
+                "inbound" if inbound else "outbound",
+                "verified writes",
+                writes,
+                "minority fenced and rejoined",
+                flush=True,
+            )
+
 
 if __name__ == "__main__":
-    check()
+    args = argparse.ArgumentParser()
+    args.add_argument("--hold", type=int, default=3)
+    opts = args.parse_args()
+    if not 1 <= opts.hold <= 1800:
+        args.error("hold a partition for 1 to 1800 seconds")
+    check(opts.hold)

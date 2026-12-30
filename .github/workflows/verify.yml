@@ -17,7 +17,7 @@ jobs:
       - name: Install validation tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y clang lld openssl libssl-dev zlib1g-dev iproute2 redis-tools redis-server python3-redis
+          sudo apt-get install -y clang lld openssl libssl-dev zlib1g-dev iproute2 strace redis-tools redis-server python3-redis
           sh scripts/compiler.sh "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - name: Build and test Blood
@@ -29,6 +29,8 @@ jobs:
           timeout 120 /usr/bin/python3 tests/recovery.py
           timeout 120 /usr/bin/python3 tests/pressure.py
           timeout 90 /usr/bin/python3 tests/checkpoints.py
+      - name: Exercise snapshot and journal storage failures
+        run: timeout 150 /usr/bin/python3 tests/disk_boundaries.py
       - name: Verify TLS authentication and binary transfers
         run: timeout 90 /usr/bin/python3 tests/tls.py
       - name: Check journal recovery and authenticated replica catch-up
@@ -39,12 +41,13 @@ jobs:
         run: |
           timeout 150 /usr/bin/python3 tests/cluster.py
           timeout 110 /usr/bin/python3 tests/discovery.py
-          timeout 110 /usr/bin/python3 tests/read_index.py
+          timeout 240 /usr/bin/python3 tests/read_index.py
+          timeout 150 /usr/bin/python3 tests/read_history.py
           timeout 120 /usr/bin/python3 tests/quorum_fault.py
           timeout 150 /usr/bin/python3 tests/voter_wal.py
           timeout 240 /usr/bin/python3 tests/quorum_recovery.py
       - name: Disconnect and reconnect a live leader inside a private network
-        run: sudo timeout -k 10 120 unshare -n /usr/bin/python3 tests/partition.py
+        run: sudo timeout -k 10 240 unshare -n /usr/bin/python3 tests/partition.py
       - name: Check disk exhaustion and permission loss on private tmpfs
         run: sudo timeout -k 5 60 bash tests/storage.sh
       - name: Load test and verify the final counter

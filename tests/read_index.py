@@ -76,7 +76,7 @@ def verify(g):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        for value in ["0", "501", "-1", "nonsense", "1"]:
+        for value in ["0", "501", "-1", "nonsense", "1"]:  # cluster-only option
             r = subprocess.run(
                 [server, "serve", "--read-spin-us", value],
                 cwd=tmp,
@@ -85,8 +85,10 @@ if __name__ == "__main__":
                 check=False,
             )
             assert r.returncode == 2
-        g = Group(Path(tmp), server_args=("--read-spin-us", "400"))
-        try:
-            verify(g)
-        finally:
-            g.close()
+    for mode in ((), ("--read-spin-us", "400"), ("--read-spin-us", "0")):
+        with tempfile.TemporaryDirectory() as tmp:
+            g = Group(Path(tmp), server_args=mode)
+            try:
+                verify(g)
+            finally:
+                g.close()

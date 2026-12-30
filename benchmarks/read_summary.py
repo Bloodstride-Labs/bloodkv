@@ -30,6 +30,8 @@ def report(path):
             round(median(rates)),
             "cores",
             round(cores, 2),
+            "server CPU us/GET",
+            round(sum(r["server_cpu_ns"] for r in rounds) / len(times) / 1000, 2),
         )
 
 

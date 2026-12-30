@@ -1,0 +1,57 @@
+namespace bloodkv
+
+// All times below are monotonic nanoseconds. These constants control
+// scheduling only. Neither a timer nor an earlier packet can confirm a vote.
+priv fn close_reads(previous: u64, now: u64) -> bool {
+    previous!=0 && now>=previous && now-previous<=1000000
+}
+
+priv fn vote_window(q: Quorum) -> u64 needs { std.sys.Clock } {
+    if !q.adaptive { return q.spin_ns }
+    if close_reads(q.previous_read,std.sys.Clock.now()) { return 200000 }
+    0
+}
+
+// Keep enough room for scheduling jitter. A short gap avoids a full
+// spin on an idle socket. A late client still gets ordinary blocking I/O.
+priv fn burst_budget(spacing: u64) -> u64 {
+    if spacing>=200000 { return 450000 }
+    150000+spacing*3/2
+}
+
+priv fn poll_burst(mut q: Quorum,mut events: [i32],total: u64) -> i32 needs { System,std.sys.Clock } {
+    let now=std.sys.Clock.now()
+    let window=q.spin_ns
+    if q.adaptive {
+        let previous=q.previous_read
+        q.previous_read=now
+        if !close_reads(previous,now) { return 0 }
+        let spacing=now-previous
+        window=burst_budget(spacing)
+        // Sleep through the start of a gap. The descriptor set includes
+        // every connection and the listener, so input can wake us early.
+        if q.leader!=q.disk.node {
+            // Only the follower takes this nap. Two successive kernel
+            // wakeups can otherwise delay the same client round trip.
+            let gap=if spacing>220000 { 65000i64 } else { 48000i64 }
+            let rc=System.timed_poll(mut events,total,[0,gap],0)
+            if rc!=0 { return rc }
+        }
+    }
+    if window==0 { return 0 }
+    let until=now+window
+    while std.sys.Clock.now()<until {
+        let rc=System.poll(mut events,total,0)
+        if rc!=0 { return rc }
+    }
+    0
+}
+
+test "a lone read, idle gap or stale clock sample never arms a burst" {
+    assert !close_reads(0,1)
+    assert !close_reads(500,499)
+    assert close_reads(500,1000500)
+    assert !close_reads(500,1000501)
+    assert burst_budget(0)==150000 && burst_budget(100000)==300000
+    assert burst_budget(200000)==450000 && burst_budget(1000000)==450000
+}

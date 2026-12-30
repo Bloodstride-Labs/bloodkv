@@ -14,9 +14,9 @@ mount -t ext4 /dev/vda /mnt
 cd /mnt
 chmod 700 .
 if ! test -e quorum;then bloodkv init-cluster /secret/members "$member";fi
-bloodkv serve --cluster /secret/members --node "$member" --read-spin-us 400 --password-file /secret/password --peer-key-file /secret/peer --tls-cert /secret/localhost.crt --tls-key /secret/localhost.key --peer-ca /secret/localhost.crt &
+bloodkv serve --cluster /secret/members --node "$member" --password-file /secret/password --peer-key-file /secret/peer --tls-cert /secret/localhost.crt --tls-key /secret/localhost.key --peer-ca /secret/localhost.crt &
 pid=$!
-echo "GUEST_READY"
+echo "GUEST_READY $(date +%s)"
 while read -r op arg;do
     kill -0 "$pid"
     case "$op" in

@@ -2,11 +2,11 @@
 
 A key-value server and command-line client written in Blood. Use it to exercise Redis-style string commands, local caching, expiry and counters with an existing RESP2 client.
 
-**Experimental 0.6.0 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+**Experimental 0.7.0 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 ## Cluster performance
 
-The [single-client GET test](benchmarks/READS.md) measured 121 µs median latency on BloodKV 0.6.0 with a 400 µs polling window, 142 µs on Redis and 188 µs on Valkey. That run used separate vCPUs and about two cores for BloodKV. In a separate run with polling off, BloodKV took 272 µs and trailed both. A fresh voter still confirms every single read. [Tuning and failure tests](CLUSTER.md#read-latency-in-060).
+[Single-client GET measurements](benchmarks/ADAPTIVE.md) cover both interleaved and fresh clusters. On one four-vCPU WSL2 host, the interleaved median was 124 µs for the default BloodKV 0.7.0 server, 140 µs for Redis and 139 µs for Valkey. BloodKV p95 was higher in that run. With fresh clusters its median and p95 were lower than both references. The three BloodKV processes used 1.49 cores during sustained reads, compared with 1.95 for the previous 400 µs setting and 0.49 for the previous blocking default. A fresh vote is required for each independent read. [Scheduling modes and recovery checks](CLUSTER.md#read-latency-in-070).
 
 In the [three-node TLS comparison](benchmarks/DURABLE.md) with eight clients, BloodKV 0.5.0 handled 679 SETs, 891 increments and 762 eight-key MSETs per second at the median of six rounds. Each successful write required two durable copies. BloodKV led the tested write workloads and eight-client GET. At one client, quorum-confirmed GET took 0.453 ms at the median versus 0.249 ms on Redis and 0.253 ms on Valkey for local primary reads.
 
@@ -28,7 +28,7 @@ Download the bloodkv-linux-amd64 artifact from a successful main run, extract it
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./bloodkv_0.6.0_amd64.deb
+sudo apt install ./bloodkv_0.7.0_amd64.deb
 mkdir -m 700 cache-demo
 cd cache-demo
 bloodkv serve --port 6380 --snapshot cache.bkv

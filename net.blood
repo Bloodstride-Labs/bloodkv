@@ -50,6 +50,7 @@ extern service System {
     fn read(fd: i32, @ptr mut buf: [u8], n: u64) -> i64 = "read"
     fn write(fd: i32, @ptr buf: [u8], n: u64) -> i64 = "write"
     fn close(fd: i32) -> i32 = "close"
+    fn timed_poll(@ptr mut events: [i32], n: u64, @ptr timeout: [i64], mask: u64) -> i32 = "ppoll"
     fn poll(@ptr mut events: [i32], n: u64, ms: i32) -> i32 = "poll"
     fn lock(fd: i32, op: i32) -> i32 = "flock"
     fn open(@ptr path: [u8], flags: i32, mode: u32) -> i32 = "open"
@@ -226,14 +227,8 @@ priv fn serve(mut db: Store,config: Options,secret: Vec<u8>,interval: u64,mut j:
         if stop>=0 { events[total*2]=stop;events[total*2+1]=1;total+=1 }
         let cluster=j.quorum.disk.node>0
         let ready=0i32
-        // Opt-in latency tradeoff. Always poll the whole set, including
-        // new clients. No idle polling after the bounded window expires.
-        if cluster && j.quorum.hot && j.quorum.spin_ns!=0 {
-            let until=std.sys.Clock.now()+j.quorum.spin_ns
-            loop {
-                ready=System.poll(mut events,total,0)
-                if ready!=0 || std.sys.Clock.now()>=until { break }
-            }
+        if cluster && j.quorum.hot {
+            ready=poll_burst(mut j.quorum,mut events,total)
             j.quorum.hot=false
         }
         if ready==0 { ready=System.poll(mut events,total,if cluster { 40 } else { 1000 }) }

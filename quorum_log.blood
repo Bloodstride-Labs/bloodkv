@@ -20,6 +20,8 @@ struct Durable {
 
 struct Quorum {
     spin_ns: u64 = 0
+    adaptive: bool = false
+    previous_read: u64 = 0
     hot: bool = false
     probe: Probe = Probe {}
     waiting: Vec<Waiting> = []
