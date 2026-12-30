@@ -1,0 +1,10 @@
+/bloodkv
+/bloodkv-*
+/.blood/
+/out/
+/build/
+*.o
+*.tar
+*.tar.gz
+.env
+.DS_Store

@@ -1,0 +1,105 @@
+namespace bloodkv
+
+@derive(Copy)
+struct Invalid {}
+@derive(Copy)
+struct Partial {}
+struct Frame { args: Vec<Vec<u8>>, next: u64 }
+pub const MAX_FRAME: u64 = 1048576
+pub const MAX_VALUE: u64 = 524288
+pub const MAX_REPLY: u64 = 4194304
+
+priv fn require(ok: bool) fails { Invalid } {
+    if !ok { fail Invalid {} }
+}
+
+priv fn decimal(buf: [u8], from: u64) -> u64 fails { Invalid, Partial } {
+    let n=0u64
+    let digits=0u64
+    for i in from..buf.len() {
+        let b=buf[i]
+        if b==13 {
+            if i+1>=buf.len() { fail Partial {} }
+            require(digits>0 && buf[i+1]==10)?
+            return n
+        }
+        require(digits<7 && b>=48 && b<=57)?
+        n=10*n+(b-48).to_u64()
+        digits+=1
+    }
+    fail Partial {}
+}
+
+// Validate boundaries before allocating or copying a value. On partial
+// input the caller retains the original buffer and resumes on the next read.
+priv fn parse(buf: [u8], at: u64) -> Frame fails { Invalid, Partial } {
+    if at>=buf.len() { fail Partial {} }
+    require(buf[at]==42)?
+    let count=decimal(buf,at+1)?
+    require(count>0 && count<=128)?
+    let pos=std.bytes.find_byte(buf,at+1,buf.len(),10)+1
+    let args=Vec.new<Vec<u8>>()
+    for _i in 0..count {
+        if pos>=buf.len() { fail Partial {} }
+        require(buf[pos]==36)?
+        let size=decimal(buf,pos+1)?
+        require(size<=MAX_VALUE)?
+        pos=std.bytes.find_byte(buf,pos+1,buf.len(),10)+1
+        let end=pos+size
+        require(end+2-at<=MAX_FRAME)?
+        if end+2>buf.len() { fail Partial {} }
+        require(buf[end]==13 && buf[end+1]==10)?
+        args.push(buf[pos..end].to_vec())
+        pos=end+2
+    }
+    Frame { args,next:pos }
+}
+
+priv fn bulk(mut out: std.bytes.Bytes, value: [u8]) {
+    out.push_byte(36)
+    out.push_u64(value.len())
+    out.push_str("\r\n")
+    out.push_bytes(value)
+    out.push_str("\r\n")
+}
+
+priv fn request(mut out: std.bytes.Bytes, args: Vec<Vec<u8>>) {
+    out.push_byte(42)
+    out.push_u64(args.len())
+    out.push_str("\r\n")
+    for item in args { bulk(mut out,item) }
+}
+
+priv fn integer(mut out: std.bytes.Bytes, n: i64) {
+    out.push_byte(58)
+    out.push_i64(n)
+    out.push_str("\r\n")
+}
+
+priv fn text(bytes: [u8]) -> str {
+    std.bytes.to_str(bytes) ?? ""
+}
+
+test "RESP2 bulk strings retain NUL, CRLF, non-UTF8 and empty values" {
+    let input: Vec<Vec<u8>> = [std.bytes.of_str("SET"),[0,255,13,10],[]]
+    let encoded=std.bytes.Bytes.new()
+    request(mut encoded,input)
+    let result=parse(encoded.view_of(),0)?
+    assert result.args[1][1]==255 && result.args[2].is_empty()
+    assert result.next==encoded.len()
+    for i in 0..encoded.len() {
+        let short=try { let _=parse(encoded.view_range(0,i),0)?;false } catch {
+            Partial {} => true, Invalid {} => false
+        }
+        assert short
+    }
+}
+
+test "oversized frames and malformed lengths are refused" {
+    for src in ["*0\r\n","*9999\r\n","*1\r\n$-2\r\n","*1\r\n$524289\r\n","*1\r\n$1\r\nx!!"] {
+        let invalid=try { let _=parse(std.bytes.of_str(src),0)?;false } catch {
+            Invalid {} => true, Partial {} => false
+        }
+        assert invalid
+    }
+}

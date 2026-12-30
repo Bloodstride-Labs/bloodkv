@@ -1,0 +1,45 @@
+namespace bloodkv
+
+// Length-delimited records with absolute deadlines. Only SAVE persists
+// changes. Restore parses data without ever dispatching stored commands.
+priv fn save(db: Store) -> bool needs { std.sys.Fs, System } {
+    if db.file.is_empty() { return false }
+    let pending="${db.file}.pending"
+    let out=std.bytes.Bytes.new()
+    out.push_str("BKV1\n")
+    for key in db.data.keys() {
+        let item=get_value(db,key)
+        let expiry=std.bytes.of_str("${item.expires}")
+        request(mut out,[key.clone(),item.bytes.clone(),expiry])
+    }
+    out.push_str("END\n")
+    try {
+        std.sys.Fs.write(pending,out.view_of().to_vec())?
+        std.sys.Fs.rename(pending,db.file)?
+        let dir=System.open(z("."),0x90000,0)
+        if dir<0 { return false }
+        let ok=System.sync(dir)==0
+        let _=System.close(dir)
+        ok
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn restore(mut db: Store, bytes: [u8], now: i64) fails { Invalid, Partial } {
+    require(bytes.len()>=9 && text(bytes[0..5])=="BKV1\n" && text(bytes[bytes.len()-4..bytes.len()])=="END\n")?
+    let at=5u64
+    while at<bytes.len()-4 {
+        let f=parse(bytes,at)?
+        require(f.args.len()==3 && f.args[0].len()<=65536 && !db.data.contains(f.args[0]))?
+        let expiry=number(f.args[2])?
+        require(expiry>=0)?
+        if expiry==0 || expiry>now { require(put(mut db,f.args[0],f.args[1],expiry,now))? }
+        at=f.next
+    }
+    require(at==bytes.len()-4)?
+}
+
+test "a corrupt snapshot is rejected" {
+    let db=empty("")
+    let ok=try { restore(mut db,b"BKV1\nbadEND\n",0)?;true } catch { Invalid {} => false, Partial {} => false }
+    assert !ok
+}
