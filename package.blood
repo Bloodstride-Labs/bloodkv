@@ -1,0 +1,7 @@
+Package {
+    name: "bloodkv"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    entry: "bloodkv.main"
+    ffi: Ffi { linux: Link { libs: [] }, symbols: ["socket", "bind", "listen", "connect", "accept4", "setsockopt", "read", "write", "close", "poll", "flock", "open", "umask", "fsync"] }
+}
