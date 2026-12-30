@@ -1,5 +1,7 @@
 # Single-client cluster reads in BloodKV 0.8.0
 
+[Results on a separate Ubuntu runner](HOSTED.md) include both layouts and their raw samples.
+
 All clients used TCP, TLS and the same Python driver on one Ubuntu 24.04 WSL2 host. The BloodKV default recognizes a same-user, all-loopback cluster and can confirm a second voter's exact current state through the Linux kernel. Redis and Valkey answer GET locally at the primary. Their failover and read semantics differ. Use the TCP control when judging the cost of per-read peer traffic. No run here measures a physical network.
 
 ## Interleaved measurements
