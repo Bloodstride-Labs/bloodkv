@@ -99,7 +99,7 @@ priv fn cluster_reply(mut db: Store,mut q: Quorum,args: Vec<Vec<u8>>,size: u64,m
     }
     if op=="INFO" && (args.len()==1 || (args.len()==2 && text(args[1]).lower()=="replication")) {
         let role=if q.leader==q.disk.node { "master" } else { "slave" }
-        let state="# Replication\r\nrole:$role\r\ncluster_node:${q.disk.node}\r\nleader_id:${q.leader}\r\nraft_term:${q.disk.term}\r\nlocal_read_checks:${q.local_checks}\r\ncommit_index:${q.disk.committed}\r\nlog_index:${q.disk.last}\r\nsnapshot_index:${q.disk.floor}\r\n"
+        let state="# Replication\r\nrole:$role\r\ncluster_node:${q.disk.node}\r\nleader_id:${q.leader}\r\nraft_term:${q.disk.term}\r\nlocal_read_checks:${q.local_checks}\r\nrpc_read_checks:${q.rpc_checks}\r\nlast_rpc_voter:${q.last_rpc_voter}\r\npipeline_gets:${q.pipeline_gets}\r\npipeline_groups:${q.pipeline_groups}\r\ncommit_index:${q.disk.committed}\r\nlog_index:${q.disk.last}\r\nsnapshot_index:${q.disk.floor}\r\n"
         if q.leader>0 {
             let addr=q.voters[q.leader-1]
             state.push("master_host:${addr.host}\r\nmaster_port:${addr.port}\r\n")

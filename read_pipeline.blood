@@ -1,0 +1,84 @@
+namespace bloodkv
+
+// A proof belongs only to the complete contiguous GETs present at
+// admission. There is no wait to fill a batch. A write, another
+// verb, invalid header or partial frame ends the run before confirmation.
+priv fn get_prefix(input: [u8],begin: u64) -> u64 {
+    let end=begin
+    for _i in 0..511u64 {
+        let key=get_key(input,end)
+        if key.begin==0 { break }
+        end=key.end+2
+        if end==input.len() { break }
+    }
+    end
+}
+
+priv fn confirm_pipeline(db: Store,mut q: Quorum,input: [u8],begin: u64,mut out: std.bytes.Bytes) -> u64
+    needs { System,std.sys.Clock,std.sys.Fs } fails { Invalid } {
+    let first=get_key(input,begin)
+    if first.begin==0 || first.end+2==input.len() { return begin }
+    let end=get_prefix(input,first.end+2)
+    if end==first.end+2 { return begin }
+    // The single-threaded dispatcher performs no client mutation or
+    // further admission between this confirmation and the last lookup.
+    let valid=read_quorum(mut q)?
+    let at=begin
+    q.pipeline_groups+=1
+    while at<end {
+        let key=get_key(input,at)
+        require(key.begin!=0 && key.end+2<=end)?
+        if valid {
+            let _=get_value_frame(db,input,key,mut out,-1)
+        } else { out.push_str("-CLUSTERDOWN no voting majority\r\n") }
+        q.pipeline_gets+=1
+        at=key.end+2
+        if out.len()>MAX_REPLY { break }
+    }
+    at
+}
+
+test "GET admission stops at a partial key or mutation" {
+    let input=std.bytes.Bytes.new()
+    request(mut input,[std.bytes.of_str("GET"),[0,255,13]])
+    let first=input.len()
+    request(mut input,[std.bytes.of_str("gEt"),[]])
+    let second=input.len()
+    request(mut input,[std.bytes.of_str("SET"),[],[1]])
+    request(mut input,[std.bytes.of_str("GET"),[]])
+    assert get_prefix(input.view_of(),0)==second
+    assert get_prefix(input.view_of(),first)==second
+    for size in first..second {
+        assert get_prefix(input.view_range(0,size),0)==first
+    }
+}
+
+// Prefer a responsive follower on asymmetric TCP links. Timing decides
+// only which peer to ask first. Never infer a positive answer from it.
+priv fn first_voter(q: Quorum) -> u64 {
+    let a=if q.disk.node==1 { 2u64 } else { 1u64 }
+    let b=6-q.disk.node-a
+    let current=if q.last_rpc_voter==b { b } else { a }
+    let other=if current==a { b } else { a }
+    let recent=q.probe_latency[current]
+    let backup=q.probe_latency[other]
+    if recent>2000000 && (backup==0 || backup<recent-recent/4 || q.rpc_checks%256==0) { return other }
+    current
+}
+
+priv fn record_latency(mut q: Quorum,to:u64,ns:u64) {
+    let before=q.probe_latency[to]
+    let sample=if ns>1000000000 { 1000000000u64 } else { ns }
+    q.probe_latency[to]=if before==0 { sample } else { (before*3+sample)/4 }
+}
+
+test "a slow voter changes order but never grants a read" {
+    let q=Quorum {disk:Durable {roster:"demo",node:1},rpc_checks:1}
+    assert first_voter(q)==2
+    q.last_rpc_voter=2
+    record_latency(mut q,2,8000000)
+    assert first_voter(q)==3
+    q.last_rpc_voter=3
+    record_latency(mut q,3,40000)
+    assert first_voter(q)==3 && q.rpc_checks==1
+}

@@ -106,6 +106,20 @@ sudo unshare -n /usr/bin/python3 tests/partition.py
 
 [Cluster transitions](quorum.blood) · [Peer protocol](quorum_rpc.blood) · [Durable state](quorum_log.blood) · [Voter log](quorum_wal.blood) · [Group commit](group_commit.blood) · [Checkpoints](quorum_snapshot.blood) · [Client routing](cluster_client.blood)
 
+## TCP reads in 0.9.0
+
+All non-loopback memberships use TCP. Set `--peer-tcp` on all voters to disallow the local transport entirely. TLS, host verification, separate client and peer secrets, fixed membership and the durable write majority are unchanged.
+
+On the leader, a complete single GET needs one new confirmation. For a pipeline the leader first finds a contiguous prefix of up to 512 complete GETs. Only requests present before confirmation can share the result. An incomplete request, malformed header, different verb or mutation ends the prefix. Responses are produced in order and never use that proof again. Large already-readable TLS records may be drained together within a four-record limit. There is no timer that waits for a pipeline to fill. Network fragmentation or larger batches can require more confirmations. Reply and aggregate queue limits still apply.
+
+Requests already waiting on multiple connections can share a read barrier when they are all reads. Mixed write groups retain the eight-request limit. A read barrier is separate from a transaction. There is no atomicity promise across an entire pipeline.
+
+For high latency or asymmetric links the leader prefers a responsive caught-up peer. It maintains a smoothed elapsed time per voter, tries the other voter after a slow response and periodically samples another eligible path when confirmations stay slow. Timings affect order only. A skip, failed read or timeout can never count as confirmation. A new election resets the preference. Heartbeats and writes still reach all available voters.
+
+Read `INFO replication` to inspect `rpc_read_checks`, `local_read_checks`, `last_rpc_voter`, `pipeline_groups` and `pipeline_gets`. Successful RPC checks count logical barriers, not packets. Groups and GETs count admitted operations, including ones refused when a majority was missing.
+
+[Pipeline tests](tests/tcp_pipeline.py) include interrupted frames, writes, missing values, a 1,100-command stream and majority loss. [The delayed-voter test](benchmarks/slow_voter.py) uses a private bridge and a network emulator inside disposable namespaces. [Benchmark setup](benchmarks/TCP.md).
+
 ## Read confirmation in 0.8.0
 
 Use `--peer-tcp` on every server to force the conventional TCP/TLS peer path. Client connections still use the configured TCP endpoint and TLS. When the membership contains any address other than exactly 127.0.0.1, the entire group uses the TCP peer path. This is the relevant path for separate machines. Read the [measurements and transport controls](benchmarks/LOCAL.md) before choosing a deployment.

@@ -254,7 +254,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
         return 2
     }
     if !server {
-        if args.len()==1 && args[0]=="version" { std.sys.Stdio.eprintln("bloodkv 0.8.0");return 0 }
+        if args.len()==1 && args[0]=="version" { std.sys.Stdio.eprintln("bloodkv 0.9.0");return 0 }
         return client(config,args,at,secret)?
     }
     require(at==args.len())?

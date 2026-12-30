@@ -66,6 +66,12 @@ priv fn broadcast(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.Clock
 // Every admitted read requires a new observation from a second voter.
 // Normal heartbeat scheduling still reaches all voters, even under read load.
 priv fn read_quorum(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
+    let confirmed=confirm_prefix(mut q)?
+    if confirmed && !q.confirmed_here { q.rpc_checks+=1 }
+    confirmed
+}
+
+priv fn confirm_prefix(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
     q.confirmed_here=false
     if q.leader!=q.disk.node { return false }
     if q.disk.committed==q.disk.last && !q.flushing {
@@ -73,9 +79,12 @@ priv fn read_quorum(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.Clo
         let last=q.disk.last
         let prior=term_at(q,last)?
         if prior==term && q.applied==last { prepare_probe(mut q) }
-        for to in 1..4u64 {
+        let first=if q.local { 1u64 } else { first_voter(q) }
+        for offset in 0..3u64 {
+            let to=(first-1+offset)%3+1
             if to==q.disk.node || q.next[to]!=last+1 { continue }
-            if q.retry[to]>std.sys.Clock.now() { continue }
+            let start=std.sys.Clock.now()
+            if q.retry[to]>start { continue }
             let optimized=q.links[to].fd>=0 && prior==term && q.applied==last
             if optimized && q.local && q.adaptive && local_confirmation(q,to) {
                 q.confirmed_here=true
@@ -94,6 +103,8 @@ priv fn read_quorum(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.Clo
             if answer.term>q.disk.term { step_down(mut q,answer.term)? }
             if q.leader!=q.disk.node || q.disk.term!=term { return false }
             if answer.ok && answer.term==term {
+                q.last_rpc_voter=to
+                if !q.local { record_latency(mut q,to,std.sys.Clock.now()-start) }
                 if q.local && optimized && answer.hint==last {
                     q.observations[to].term=term
                     q.observations[to].index=last

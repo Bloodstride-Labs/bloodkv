@@ -1,8 +1,8 @@
 namespace bloodkv
 
 // Store the wire format of a no-op AppendEntries and its expected shape.
-// This is a codec only. Every read sends bytes after admission and consumes
-// one new reply on a TLS stream with at most one RPC in flight.
+// This is a codec only. Each TCP read group sends bytes after admission
+// and consumes a fresh TLS reply. There is at most one RPC in flight per peer.
 struct Probe {
     term: u64 = 0
     index: u64 = 0
@@ -34,7 +34,9 @@ priv fn fast_heartbeat(mut q: Quorum, input: [u8],mut out: std.bytes.Bytes) -> b
     if q.leader==q.disk.node || input.len()!=q.probe.frame.len() || !current_probe(q) ||
         q.flushing || q.receiving!=0 || System.compare(input,q.probe.frame.view_of(),input.len())!=0 { return false }
     if term_at(q,q.disk.last)?!=q.disk.term { return false }
-    delay_election(mut q)?
+    // An existing randomized deadline that is still at least a full
+    // minimum election interval away already covers this heartbeat.
+    if q.election<std.sys.Clock.now()+2400000000 { delay_election(mut q)? }
     out.push_bytes(q.probe.expected.view_of())
     true
 }
@@ -43,13 +45,11 @@ priv fn probe_vote(stream: Stream, p: Probe, spin_ns: u64) -> Answer needs { Sys
     send_all(stream,p.frame.view_of())?
     if spin_ns!=0 {
         // At the deadline the usual bounded TLS read takes over.
-        let flags=Vec.filled<i32>(2,0)
-        flags[0]=stream.fd
-        flags[1]=1
+        let flags=[stream.fd,1i32]
         let deadline=std.sys.Clock.now()+spin_ns
         while System.poll(mut flags,1,0)==0 && std.sys.Clock.now()<deadline {}
     }
-    let buf=Vec.filled<u8>(128,0)
+    let buf=[0u8;128]
     let n=read_stream(stream,mut buf)
     require(n>0)?
     if n.to_u64()==p.expected.len() && System.compare(buf,p.expected.view_of(),n.to_u64())==0 {

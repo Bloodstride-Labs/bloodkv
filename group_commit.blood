@@ -51,6 +51,13 @@ priv fn commit_ready(mut db: Store,mut q: Quorum,mut clients: Vec<Peer>,mut pend
     let begin=0u64
     while begin<q.waiting.len() {
         let end=if q.waiting.len()-begin>8 { begin+8 } else { q.waiting.len() }
+        // A contiguous run of GETs already admitted on distinct connections
+        // may share one fresh barrier. Keep mixed writes at the original cap.
+        let read_end=begin
+        while read_end<q.waiting.len() && text(q.waiting[read_end].words[0]).upper()=="GET" {
+            read_end+=1
+        }
+        if read_end>end { end=read_end }
         let keys=Vec.new<Vec<u8>>()
         let error=""
         let needs_write=for i in begin..end {

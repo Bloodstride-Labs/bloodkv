@@ -203,6 +203,8 @@ priv fn elect(mut db: Store, mut q: Quorum) needs { System,std.sys.Fs,std.sys.Cl
     checkpoint_state(mut q)?
     if !request_votes(mut q,false)? { return }
     q.leader=q.disk.node
+    q.last_rpc_voter=0
+    q.probe_latency=[0,0,0,0]
     q.next=Vec.filled<u64>(4,q.disk.last+1)
     q.retry=Vec.filled<u64>(4,0)
     // A new leader must commit a current-term entry before serving any

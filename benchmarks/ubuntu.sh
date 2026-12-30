@@ -3,6 +3,13 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 base=09cabfa86eb79ab7ca6204cbed8aae9695852112
+mode=${2:-local}
+if [[ $mode == tcp ]];then
+    base=a7036e2d5f7dc937d96b584ec02b2a90b2417347
+elif [[ $mode != local ]];then
+    echo "Choose local or tcp" >&2
+    exit 2
+fi
 results=$(realpath -m "$1")
 mkdir -p "$results"
 tmp=$(mktemp -d /tmp/bkv-compare.XXXXXXXX)
@@ -24,6 +31,17 @@ tar -xzf valkey.tgz -C valkey
 for tree in previous current; do
     (cd "$tree"; sh scripts/build.sh)
 done
+if [[ $mode == tcp ]]; then
+    args=(--engine "$tmp/current/out/bloodkv" --previous "$tmp/previous/out/bloodkv"
+        --redis "$tmp/redis/usr/bin/redis-server" --valkey "$tmp/valkey/valkey-9.2.2-noble-x86_64/bin/valkey-server"
+        --rounds 12 --serial 1024 --batches 96 --depths 1 64 256 512)
+    for driver in wire client; do
+        extra=()
+        if [[ $driver == wire ]];then extra=(--wire);fi
+        sudo unshare -n /usr/bin/python3 -u current/benchmarks/network_reads.py "${args[@]}" "${extra[@]}" --out "$results/tcp-$driver.json"
+    done
+    exit
+fi
 args=(--pin --transport-control --engine "$tmp/current/out/bloodkv" --previous "$tmp/previous/out/bloodkv"
       --redis "$tmp/redis/usr/bin/redis-server" --valkey "$tmp/valkey/valkey-9.2.2-noble-x86_64/bin/valkey-server")
 # Create an isolated loopback network. All servers run as the invoking user.

@@ -69,17 +69,22 @@ def visible_servers(home, secret, ports):
 
 
 @contextmanager
-def reference(home, binary):
+def reference(home, binary, *, network=None):
     home = Path(home)
-    secret = keys(home)
-    ports = endpoints()
-    clients = visible_servers(home, secret, ports)
+    hosts = network.hosts if network else ["127.0.0.1"] * 3
+    secret = keys(home, hosts if network else ())
+    ports = network.ports if network else endpoints()
+    clients = (
+        [client(home, p, secret, host=h) for p, h in zip(ports, hosts)]
+        if network
+        else visible_servers(home, secret, ports)
+    )
     with ExitStack() as cleanup:
         for i, (p, c) in enumerate(zip(ports, clients)):
             path = home / f"node-{i}"
             path.mkdir(mode=0o700)
             config = path / "server.conf"
-            config.write_text(f"""bind 127.0.0.1
+            config.write_text(f"""bind {hosts[i]}
 port 0
 tls-port {p}
 tls-cert-file {home}/localhost.crt
@@ -92,7 +97,7 @@ requirepass {secret}
 masterauth {secret}
 cluster-enabled yes
 cluster-config-file cluster.conf
-cluster-announce-ip 127.0.0.1
+cluster-announce-ip {hosts[i]}
 cluster-node-timeout 5000
 appendonly yes
 appendfsync always
@@ -102,7 +107,11 @@ loglevel warning
 """)
             config.chmod(0o600)
             proc = subprocess.Popen(
-                [binary, str(config)], cwd=path, stdout=subprocess.DEVNULL
+                network.command(i, [binary, str(config)])
+                if network
+                else [binary, str(config)],
+                cwd=path,
+                stdout=subprocess.DEVNULL,
             )
             cleanup.callback(stop, proc)
             cleanup.callback(c.close)
@@ -114,8 +123,8 @@ loglevel warning
 
         command(primary, "ADDSLOTSRANGE", 0, 16383)
         owner = command(primary, "MYID")
-        for other in ports[1:]:
-            command(primary, "MEET", "127.0.0.1", other)
+        for other, host in zip(ports[1:], hosts[1:]):
+            command(primary, "MEET", host, other)
 
         def joined():
             return all(b"cluster_known_nodes:3" in command(c, "INFO") for c in clients)
@@ -140,9 +149,9 @@ loglevel warning
 
 
 @contextmanager
-def voters(home, binary, *, server_args=()):
+def voters(home, binary, *, server_args=(), network=None):
     cluster.server = Path(binary).resolve()
-    group = cluster.Group(home, server_args=server_args)
+    group = cluster.Group(home, server_args=server_args, network=network)
     try:
         for n in range(3):
             group.start(n)

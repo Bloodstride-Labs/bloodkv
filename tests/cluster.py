@@ -14,25 +14,30 @@ from tls import cli, client, keys, port, server
 
 
 class Group:
-    def __init__(self, home, *, server_args=()):
+    def __init__(self, home, *, server_args=(), network=None):
+        self.network = network
         self.server_args = server_args
         self.home = Path(home)
-        self.secret = keys(self.home)
+        self.secret = keys(self.home, network.hosts if network else ())
         self.peer = self.home / "peer"
         self.peer.write_text(secrets.token_hex(32))
         self.peer.chmod(0o600)
         ports = set()
         while len(ports) < 3:
             ports.add(port())
-        self.ports = sorted(ports)
+        self.ports = network.ports if network else sorted(ports)
         self.config = self.home / "members.json"
         self.config.write_text(
             json.dumps(
                 {
                     "group": secrets.token_hex(16),
                     "voters": [
-                        {"host": "127.0.0.1", "port": p, "name": "localhost"}
-                        for p in self.ports
+                        {
+                            "host": network.hosts[i] if network else "127.0.0.1",
+                            "port": p,
+                            "name": "localhost",
+                        }
+                        for i, p in enumerate(self.ports)
                     ],
                 }
             )
@@ -46,7 +51,12 @@ class Group:
                 cwd=self.path(i),
                 check=True,
             )
-            self.clients[i] = client(self.home, self.ports[i], self.secret)
+            self.clients[i] = client(
+                self.home,
+                self.ports[i],
+                self.secret,
+                host=network.hosts[i] if network else "localhost",
+            )
 
     def path(self, i):
         return self.home / f"node-{i + 1}"
@@ -73,6 +83,8 @@ class Group:
             "--peer-ca",
             self.home / "localhost.crt",
         ]
+        if self.network:
+            args = self.network.command(i, args)
         self.nodes[i] = subprocess.Popen(args, cwd=self.path(i))
 
     def kill(self, i):

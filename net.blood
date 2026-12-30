@@ -89,6 +89,15 @@ priv fn write_command(op: str) -> bool {
 priv fn consume(mut db: Store,mut c: Peer,secret: Vec<u8>,mut j: Journal,config: Options) needs { std.sys.Fs, std.sys.Clock, System } fails { Invalid } {
     let pos=0u64
     while pos<c.inbox.len() {
+        if c.authenticated && !c.raft_only && j.quorum.disk.node>0 &&
+            j.quorum.disk.node==j.quorum.leader {
+            let after=confirm_pipeline(db,mut j.quorum,c.inbox.view_of(),pos,mut c.outbox)?
+            if after>pos {
+                pos=after
+                if c.outbox.len()>MAX_REPLY { c.quitting=true;break }
+                continue
+            }
+        }
         if c.authenticated && j.ready {
             let next=get_frame(db,c.inbox.view_of(),pos,mut c.outbox,-1)
             if next>0 {
@@ -220,7 +229,7 @@ priv fn serve(mut db: Store,config: Options,secret: Vec<u8>,interval: u64,mut j:
     let clients=Vec.new<Peer>()
     let auxiliary=if j.quorum.local { peer_listener(port) } else { -1i32 }
     defer { if auxiliary>=0 { let _=System.close(auxiliary) } }
-    let queue=if j.quorum.local { open_events(listener,auxiliary) } else { -1i32 }
+    let queue=if j.quorum.disk.node!=0 { open_events(listener,auxiliary) } else { -1i32 }
     defer { if queue>=0 { let _=System.close(queue) } }
     let batch=Vec.filled<i32>(204,0)
     let events=Vec.filled<i32>(136,0)
@@ -358,6 +367,7 @@ priv fn process_peer(mut db: Store,mut c: Peer,mut j: Journal,mut pending: u64,m
     let stream=Stream { fd,tls:c.tls }
     let keep=tick-c.last<limit && (flags&40)==0
     let reading=c.outbox.len()==0
+    let decode=false
     let partial=false
     if keep && !c.ready {
         System.clear_errors()
@@ -367,7 +377,13 @@ priv fn process_peer(mut db: Store,mut c: Peer,mut j: Journal,mut pending: u64,m
     }
     if keep && c.ready && reading && (flags&5)!=0 {
         let n=if buffered>0 { buffered.to_i64() } else { read_stream(stream,mut buf) }
-        if n<=0 { c.want=want(c.tls,n);keep=c.want!=0 }
+        if n<=0 {
+            c.want=want(c.tls,n)
+            keep=c.want!=0
+            // The preceding nonblocking pipeline drain may have needed
+            // a TLS control write. Decode saved bytes when it is complete.
+            decode=c.want==1 && c.inbox.len()>0
+        }
         else if pending+c.inbox.len()+n.to_u64()>QUEUE_LIMIT { keep=false }
         else {
             c.want=1
@@ -402,20 +418,52 @@ priv fn process_peer(mut db: Store,mut c: Peer,mut j: Journal,mut pending: u64,m
             }
             if next<size {
                 c.inbox.push_bytes(buf[next..size])
-                try { consume(mut db,mut c,secret,mut j,config)? } catch {
-                    Invalid {} => {
-                        std.sys.Stdio.eprintln("bloodkv: journal operation failed, stopping before acknowledgement")
-                        fail Invalid {}
+                decode=true
+                if next==0 && size>=1024 && c.inbox.len()==size && c.authenticated &&
+                    !c.raft_only && c.tls!=0 && j.quorum.disk.node>0 && j.quorum.leader==j.quorum.disk.node {
+                    let first=get_key(c.inbox.view_of(),0)
+                    if first.begin>0 && first.end+2<size {
+                        // Drain at most three additional already-ready TLS
+                        // records before taking the group's confirmation.
+                        for _record in 0..3u64 {
+                            let can_read=[fd,1i32]
+                            if System.tls_pending(c.tls)==0 && (System.poll(mut can_read,1,0)!=1 || can_read[1]>>16!=1) { break }
+                            let extra=read_stream(stream,mut buf)
+                            if extra<=0 {
+                                c.want=want(c.tls,extra)
+                                keep=c.want!=0
+                                decode=c.want!=4
+                                break
+                            }
+                            if pending+c.inbox.len()+extra.to_u64()>QUEUE_LIMIT { return false }
+                            c.inbox.push_bytes(buf[0..extra.to_u64()])
+                        }
                     }
                 }
             }
         }
     }
+    if decode {
+        try { consume(mut db,mut c,secret,mut j,config)? } catch {
+            Invalid {} => {
+                std.sys.Stdio.eprintln("bloodkv: journal operation failed, stopping before acknowledgement")
+                fail Invalid {}
+            }
+        }
+    }
     if keep && !partial && (flags&5)!=0 && c.outbox.len()>0 {
+        // Let TCP assemble full segments across the TLS records of one
+        // queued large reply. Always uncork before polling for more I/O.
+        let cork=j.quorum.disk.node!=0 && !c.raft_only && c.outbox.len()>16384 &&
+            System.option(fd,6,3,[1],4)==0
         let sent=write_stream(stream,c.outbox.view_of())
         if sent<=0 { c.want=want(c.tls,sent);keep=c.want!=0 }
-        else if sent.to_u64()==c.outbox.len() && sent>65536 { c.outbox=std.bytes.Bytes.new() }
+        else if sent.to_u64()==c.outbox.len() {
+            if sent>540672 || (j.quorum.disk.node==0 && sent>65536) { c.outbox=std.bytes.Bytes.new() }
+            else { c.outbox.clear() }
+        }
         else { c.outbox.consume(sent.to_u64()) }
+        if cork && System.option(fd,6,3,[0],4)!=0 { keep=false }
         if sent>0 { c.want=if c.outbox.len()>0 { 4 } else { 1 } }
     }
     let retained=c.inbox.len()+c.outbox.len()

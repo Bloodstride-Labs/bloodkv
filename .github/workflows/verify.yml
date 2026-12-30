@@ -43,10 +43,13 @@ jobs:
           timeout 110 /usr/bin/python3 tests/discovery.py
           TMPDIR=/dev/shm timeout 150 /usr/bin/python3 tests/peer_transport.py
           timeout 240 /usr/bin/python3 tests/read_index.py
+          timeout 120 /usr/bin/python3 tests/tcp_pipeline.py
           timeout 150 /usr/bin/python3 tests/read_history.py
           timeout 120 /usr/bin/python3 tests/quorum_fault.py
           timeout 150 /usr/bin/python3 tests/voter_wal.py
           timeout 240 /usr/bin/python3 tests/quorum_recovery.py
+      - name: Exercise a delayed TCP voter with a live majority
+        run: sudo timeout -k 5 120 unshare -n /usr/bin/python3 benchmarks/slow_voter.py "$PWD/out/bloodkv"
       - name: Disconnect and reconnect a live leader inside a private network
         run: sudo timeout -k 10 240 unshare -n /usr/bin/python3 tests/partition.py
       - name: Check disk exhaustion and permission loss on private tmpfs

@@ -31,7 +31,7 @@ def cpu_ticks(pids):
 
 
 @contextmanager
-def load_target(home, program, is_voter, spin, pin, tcp=False):
+def load_target(home, program, is_voter, spin, pin, tcp=False, network=None):
     launch = voters if is_voter else reference
     options = (
         {"server_args": ("--read-spin-us", str(spin))}
@@ -40,7 +40,11 @@ def load_target(home, program, is_voter, spin, pin, tcp=False):
     )
     if tcp:
         options["server_args"] = ("--peer-tcp",)
-    with launch(home, program, **options) as (primary, followers, group):
+    with launch(home, program, network=network, **options) as (
+        primary,
+        followers,
+        group,
+    ):
         if is_voter:
             pids = [
                 group.nodes[c.info("replication")["cluster_node"] - 1].pid
