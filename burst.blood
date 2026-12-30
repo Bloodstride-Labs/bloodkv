@@ -26,6 +26,7 @@ priv fn observe_idle(mut q: Quorum, tick: u64) {
     if q.local || !q.adaptive { return }
     if !close_reads(q.previous_read,tick) {
         q.idle_ns=0
+        q.late_ns=0
         return
     }
     let sample=tick-q.previous_read
@@ -33,11 +34,14 @@ priv fn observe_idle(mut q: Quorum, tick: u64) {
     else { q.idle_ns=(q.idle_ns*3+sample)/4 }
 }
 
-priv fn tcp_wait(idle: u64) -> i64 {
-    // Leave headroom for timer wakeup. Never arm an unbounded busy loop.
-    if idle<=14000 { return 0 }
-    let gap=(idle-10000)*3/4
-    if gap>180000 { return 180000 }
+// Learn timer overhead separately on each server. When input has
+// already arrived by the timed wakeup, back off the next sleep. A late
+// timer can otherwise add two successive scheduler stalls per request.
+priv fn tcp_wait(idle: u64,leader: bool,penalty: u64) -> i64 {
+    let margin=if leader { 31000u64 } else { 18000u64 }
+    if idle<=margin+penalty+5000 { return 0 }
+    let gap=(idle-margin-penalty)*2/3
+    if gap>135000 { return 135000 }
     gap.to_i64()
 }
 
@@ -50,16 +54,18 @@ priv fn poll_burst(mut q: Quorum,mut events: [i32],total: u64) -> i32 needs { Sy
         if !close_reads(previous,now) { return 0 }
         let spacing=now-previous
         window=if q.local { burst_budget(spacing) }
-            else if q.idle_ns<120000 { 225000u64 } else { 430000u64 }
+            else if q.idle_ns<120000 { 275000u64 } else { 480000u64 }
         // Sleep on the entire descriptor set through part of a measured
         // gap. Traffic can wake the poll early. Idle servers do not spin.
-        let gap=if !q.local { tcp_wait(q.idle_ns) }
+        let gap=if !q.local { tcp_wait(q.idle_ns,q.leader==q.disk.node,q.late_ns) }
             else if q.leader==q.disk.node { 0i64 }
             else if spacing>220000 { 65000i64 } else { 48000i64 }
         if gap>0 {
             let rc=System.timed_poll(mut events,total,[0,gap],0)
+            if !q.local && rc>0 && q.late_ns<60000 { q.late_ns+=5000 }
             if rc!=0 { return rc }
         }
+        if !q.local && q.late_ns>0 { q.late_ns-=1000 }
     }
     if window==0 { return 0 }
     let until=now+window
@@ -82,11 +88,15 @@ test "a lone read, idle gap or stale clock sample never arms a burst" {
 test "TCP waits track idle gaps without carrying a sample across a pause" {
     let q=Quorum {adaptive:true,previous_read:500}
     observe_idle(mut q,60500)
-    assert q.idle_ns==60000 && tcp_wait(q.idle_ns)==37500
+    assert q.idle_ns==60000 && tcp_wait(q.idle_ns,false,0)==28000 && tcp_wait(q.idle_ns,true,0)==19333
     observe_idle(mut q,140500)
     assert q.idle_ns==80000
     observe_idle(mut q,20500)
     assert q.idle_ns==20000
+    assert tcp_wait(60000,true,30000)==0
+    assert tcp_wait(60000,true,0)<tcp_wait(60000,false,0)
+    q.late_ns=5000
     observe_idle(mut q,1500000)
-    assert q.idle_ns==0 && tcp_wait(0)==0 && tcp_wait(999999)==180000
+    assert q.late_ns==0
+    assert q.idle_ns==0 && tcp_wait(0,true,0)==0 && tcp_wait(999999,false,0)==135000
 }
