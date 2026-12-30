@@ -12,6 +12,7 @@ on:
       - '.github/workflows/read-cost.yml'
       - 'benchmarks/ubuntu.sh'
       - 'benchmarks/network_reads.py'
+      - 'burst.blood'
 permissions:
   contents: read
 jobs:
