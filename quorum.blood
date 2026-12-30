@@ -1,0 +1,224 @@
+namespace bloodkv
+
+// Fixed membership, one vote per term. Positive votes and successful
+// AppendEntries replies are sent only after the corresponding durable write.
+struct Packet {
+    op: str
+    from: u64
+    term: u64
+    prev: u64
+    prior: u64
+    commit: u64 = 0
+    extra: u64 = 0
+    bytes: Vec<u8> = []
+}
+@derive(Copy)
+struct Answer { term: u64, ok: bool, hint: u64 }
+
+priv fn delay_election(mut q: Quorum) needs { System,std.sys.Clock } fails { Invalid } {
+    let rnd=Vec.filled<u8>(4,0)
+    require(System.entropy(mut rnd,4,0)==4)?
+    q.election=std.sys.Clock.now()+2400000000+(u32le(rnd,0).to_u64()%1600)*1000000
+}
+
+priv fn step_down(mut q: Quorum, term: u64) needs { System,std.sys.Clock,std.sys.Fs } fails { Invalid } {
+    if term>q.disk.term {
+        q.disk.term=term
+        q.disk.vote=0
+        save_term(q.disk)?
+    }
+    q.leader=0
+    q.receiving=0
+    q.incoming=std.bytes.Bytes.new()
+    delay_election(mut q)?
+}
+
+priv fn up_to_date(local_term: u64, index: u64, requested: u64, last: u64) -> bool {
+    requested>local_term || (requested==local_term && last>=index)
+}
+
+priv fn receive_vote(mut q: Quorum,m: Packet) -> bool needs { System,std.sys.Clock,std.sys.Fs } fails { Invalid } {
+    if !up_to_date(term_at(q,q.disk.last)?,q.disk.last,m.prior,m.prev) { return false }
+    if m.op=="pre" {
+        return m.term>q.disk.term && (q.leader==0 || (q.leader!=q.disk.node && std.sys.Clock.now()>=q.election))
+    }
+    if m.term!=q.disk.term || (q.disk.vote!=0 && q.disk.vote!=m.from) { return false }
+    q.disk.vote=m.from
+    save_term(q.disk)?
+    delay_election(mut q)?
+    true
+}
+
+priv fn append_entries(mut db: Store,mut q: Quorum,m: Packet) -> bool needs { System,std.sys.Clock,std.sys.Fs } fails { Invalid } {
+    if m.prev<q.disk.floor || m.prev>q.disk.last || term_at(q,m.prev)?!=m.prior { return false }
+    let through=m.prev
+    if m.extra>0 {
+        if m.extra<m.prior || m.extra>m.term { return false }
+        through+=1
+        if through<=q.disk.last && term_at(q,through)?!=m.extra {
+            // Never remove an entry known committed. Ignore the conflicting
+            // suffix durably before publishing any replacement entry.
+            if through<=q.disk.committed { return false }
+            q.disk.last=m.prev
+            save_term(q.disk)?
+        }
+        if through>q.disk.last {
+            append_vote_log(mut q,Entry { term:m.extra,effect:m.bytes.clone() })?
+        } else if read_entry(through)?.effect!=m.bytes { return false }
+    }
+    let commit=if m.commit<through { m.commit } else { through }
+    if commit>q.disk.committed {
+        q.disk.committed=commit
+        save_term(q.disk)?
+        apply_committed(mut db,mut q)?
+        compact_quorum(db,mut q)?
+    }
+    true
+}
+
+priv fn peer_request(mut db: Store,mut q: Quorum,m: Packet) -> Answer needs { System,std.sys.Clock,std.sys.Fs } fails { Invalid } {
+    if m.op!="pre" && m.term>q.disk.term { step_down(mut q,m.term)? }
+    let ok=false
+    if m.op=="pre" || m.op=="vote" {
+        ok=receive_vote(mut q,m)?
+    } else if m.term==q.disk.term && m.term>0 {
+        q.leader=m.from
+        delay_election(mut q)?
+        if m.op=="install" { ok=snapshot_piece(mut db,mut q,m)? }
+        else if m.op=="append" { ok=append_entries(mut db,mut q,m)? }
+    }
+    Answer { term:q.disk.term,ok,hint:q.disk.last }
+}
+
+priv fn contact(mut q: Quorum, to: u64, m: Packet) -> Answer needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
+    if q.leader==q.disk.node && q.retry[to]>std.sys.Clock.now() {
+        return Answer { term:0,ok:false,hint:0 }
+    }
+    let reply=try { rpc(q,to,m)? } catch { Invalid {} => {
+        // Avoid head-of-line blocking on every client command when one
+        // voter is unavailable. Never count a skipped peer as a vote.
+        q.retry[to]=std.sys.Clock.now()+400000000
+        Answer { term:0,ok:false,hint:0 }
+    } }
+    if reply.term>q.disk.term { step_down(mut q,reply.term)? }
+    reply
+}
+
+priv fn send_image(mut q: Quorum, to: u64) -> bool needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
+    let image=checked_file("quorum/image-${q.disk.floor}",50331660)?
+    let pos=0u64
+    while pos<image.len() {
+        let end=if image.len()-pos>262144 { pos+262144 } else { image.len() }
+        let m=Packet { op:"install",from:q.disk.node,term:q.disk.term,prev:q.disk.floor,
+            prior:q.disk.floor_term,commit:pos,extra:image.len(),bytes:image[pos..end].to_vec() }
+        let answer=contact(mut q,to,m)?
+        if !answer.ok || q.leader!=q.disk.node { return false }
+        pos=end
+    }
+    q.next[to]=q.disk.floor+1
+    true
+}
+
+priv fn catch_up(mut q: Quorum, to: u64) -> bool needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
+    // Bound catch-up work per turn. Count only positive replies for the
+    // complete current log toward this round's majority.
+    for _attempt in 0..8u64 {
+        let at=q.next[to]
+        if at<=q.disk.floor {
+            if !send_image(mut q,to)? { return false }
+            continue
+        }
+        let prev=at-1
+        let term=term_at(q,prev)?
+        let m=Packet { op:"append",from:q.disk.node,term:q.disk.term,prev,prior:term,commit:q.disk.committed }
+        if at<=q.disk.last {
+            let entry=read_entry(at)?
+            m.extra=entry.term
+            m.bytes=entry.effect.clone()
+        }
+        let answer=contact(mut q,to,m)?
+        if q.leader!=q.disk.node || answer.term!=q.disk.term { return false }
+        if answer.ok {
+            if at<=q.disk.last { q.next[to]=at+1 }
+            if q.next[to]>q.disk.last { return true }
+        } else {
+            if at<=1 { return false }
+            q.next[to]=if answer.hint<prev { answer.hint+1 } else { prev }
+        }
+    }
+    false
+}
+
+priv fn majority(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
+    if q.leader!=q.disk.node { return false }
+    // A newly elected leader may have just one reachable peer and that
+    // peer may need more than a single batch. Continue while it is making
+    // progress, rather than entering a fresh election every eight entries.
+    for _batch in 0..36u64 {
+        let votes=1u64
+        let progress=false
+        for to in 1..4u64 {
+            if to==q.disk.node { continue }
+            let before=q.next[to]
+            if catch_up(mut q,to)? { votes+=1 }
+            if q.leader!=q.disk.node { return false }
+            if before!=q.next[to] { progress=true }
+        }
+        if votes>=2 {
+            q.heartbeat=std.sys.Clock.now()+250000000
+            return true
+        }
+        if !progress { break }
+    }
+    step_down(mut q,q.disk.term)?
+    false
+}
+
+priv fn request_votes(mut q: Quorum, preview: bool) -> bool needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
+    let term=if preview { q.disk.term+1 } else { q.disk.term }
+    let op=if preview { "pre" } else { "vote" }
+    let m=Packet { op,from:q.disk.node,term,prev:q.disk.last,prior:term_at(q,q.disk.last)? }
+    let before=q.disk.term
+    for to in 1..4u64 {
+        if to==q.disk.node { continue }
+        let answer=contact(mut q,to,m)?
+        if q.disk.term!=before { return false }
+        if answer.ok { return true }
+    }
+    false
+}
+
+priv fn elect(mut db: Store, mut q: Quorum) needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
+    q.leader=0
+    delay_election(mut q)?
+    if !request_votes(mut q,true)? { return }
+    q.disk.term+=1
+    q.disk.vote=q.disk.node
+    save_term(q.disk)?
+    if !request_votes(mut q,false)? { return }
+    q.leader=q.disk.node
+    q.next=Vec.filled<u64>(4,q.disk.last+1)
+    q.retry=Vec.filled<u64>(4,0)
+    // A new leader must commit a current-term entry before serving any
+    // reads. This also commits prior terms inherited from earlier leaders.
+    let item=Entry { term:q.disk.term,effect:[] }
+    append_vote_log(mut q,item)?
+    if !majority(mut q)? { return }
+    q.disk.committed=q.disk.last
+    save_term(q.disk)?
+    apply_committed(mut db,mut q)?
+    compact_quorum(db,mut q)?
+}
+
+priv fn tick_quorum(mut db: Store,mut q: Quorum, now: u64) needs { System,std.sys.Clock,std.sys.Fs } fails { Invalid } {
+    if q.leader==q.disk.node {
+        if now>=q.heartbeat { let _=majority(mut q)? }
+    } else if now>=q.election { elect(mut db,mut q)? }
+}
+
+test "only a log at least as recent may win an election" {
+    assert up_to_date(2,10,3,5)
+    assert up_to_date(2,10,2,10)
+    assert !up_to_date(2,10,2,9)
+    assert !up_to_date(2,10,1,15)
+}

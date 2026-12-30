@@ -1,0 +1,53 @@
+namespace bloodkv
+
+// The state pointer is replaced only after its new image is durable.
+// Earlier files become garbage only once that pointer has been synced.
+priv fn retire_prefix(old: Durable, current: Durable) needs { std.sys.Fs } {
+    let through=if current.last<old.last || current.floor>=old.last { old.last } else { current.floor }
+    for n in old.floor..through { std.sys.Fs.remove("quorum/log-${n+1}") ?? () }
+    if old.floor!=0 && old.floor!=current.floor { std.sys.Fs.remove("quorum/image-${old.floor}") ?? () }
+}
+
+priv fn compact_quorum(db: Store,mut q: Quorum) needs { std.sys.Fs,System } fails { Invalid } {
+    if q.applied!=q.disk.committed || q.applied-q.disk.floor<256 { return }
+    let old=q.disk.clone()
+    let term=term_at(q,q.applied)?
+    let bytes=snapshot_bytes(db)
+    durable_file("quorum/image-${q.applied}",bytes.view_of())?
+    q.disk.floor=q.applied
+    q.disk.floor_term=term
+    save_term(q.disk)?
+    retire_prefix(old,q.disk)
+}
+
+priv fn install_image(mut db: Store,mut q: Quorum,index: u64,term: u64) needs { std.sys.Fs,System,std.sys.Clock } fails { Invalid } {
+    require(index>q.disk.committed && term>0 && term<=q.disk.term)?
+    let next=empty("")
+    try { restore(mut next,q.incoming.view_of(),now_ms())? } catch { Partial {} => fail Invalid {}, _ => ? }
+    let old=q.disk.clone()
+    let keep=index<=q.disk.last && term_at(q,index)?==term
+    durable_file("quorum/image-$index",q.incoming.view_of())?
+    q.disk.floor=index
+    q.disk.floor_term=term
+    if !keep { q.disk.last=index }
+    q.disk.committed=index
+    save_term(q.disk)?
+    db=move next
+    q.applied=index
+    q.incoming=std.bytes.Bytes.new()
+    q.receiving=0
+    retire_prefix(old,q.disk)
+}
+
+priv fn snapshot_piece(mut db: Store,mut q: Quorum,m: Packet) -> bool needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
+    if m.prev<=q.disk.committed { return true }
+    if m.commit==0 {
+        q.receiving=m.prev
+        q.incoming=std.bytes.Bytes.new()
+    }
+    if q.receiving!=m.prev || q.incoming.len()!=m.commit || m.extra>50331648 ||
+        m.commit+m.bytes.len()>m.extra || m.bytes.is_empty() { return false }
+    q.incoming.push_bytes(m.bytes)
+    if q.incoming.len()==m.extra { install_image(mut db,mut q,m.prev,m.prior)? }
+    true
+}

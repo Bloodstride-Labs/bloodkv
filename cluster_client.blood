@@ -1,0 +1,41 @@
+namespace bloodkv
+
+priv fn find_leader(endpoint: Member, node: u64, ctx: u64, secret: Vec<u8>) -> bool needs { System } fails { Invalid } {
+    let stream=dial(endpoint.port,ipv4(endpoint.host)?,ctx,endpoint.name,700)?
+    defer disconnect(stream)
+    login(stream,secret)?
+    let body=std.bytes.Bytes.new()
+    request(mut body,[std.bytes.of_str("BKV.LEADER")])
+    send_all(stream,body.view_of())?
+    let actual=Vec.filled<u8>(7,0)
+    let at=0u64
+    while at<7 {
+        let n=read_stream(stream,mut actual[at..7])
+        require(n>0)?
+        at+=n.to_u64()
+    }
+    actual[0]==36 && text(actual[1..7])=="1\r\n$node\r\n"
+}
+
+// Discovery may retry. A client command is sent at most once, including
+// when its reply was lost. Applications reconcile ambiguous writes.
+priv fn cluster_client(config: Options,args: Vec<str>,offset: u64,secret: Vec<u8>) -> u8 needs { System,std.sys.Fs } fails { Invalid } {
+    require(!config.tls.ca.is_empty() && offset<args.len())?
+    let cfg=membership(config.cluster)?
+    let ctx=context(config.tls,false)?
+    defer System.free_ctx(ctx)
+    for _round in 0..12u64 {
+        for i in 0..3u64 {
+            let server=cfg.voters[i]
+            if find_leader(server,i+1,ctx,secret) ?? false {
+                let dest=config.clone()
+                dest.host=ipv4(server.host)?
+                dest.port=server.port
+                dest.tls.name=server.name.clone()
+                return client(dest,args,offset,secret)?
+            }
+        }
+        let _=System.pause_us(300000)
+    }
+    fail Invalid {}
+}

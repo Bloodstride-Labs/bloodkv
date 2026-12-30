@@ -57,10 +57,14 @@ priv fn disconnect(stream: Stream) needs { System } {
 }
 
 priv fn outbound(port: u64, host: u32, ctx: u64, name: str) -> Stream needs { System } fails { Invalid } {
+    dial(port,host,ctx,name,3000)?
+}
+
+priv fn dial(port: u64, host: u32, ctx: u64, name: str, timeout_ms: u64) -> Stream needs { System } fails { Invalid } {
     let fd=System.socket(2,0x80001,0)
     require(fd>=0)?
     errdefer { let _=System.close(fd) }
-    let timeout: Vec<i32> = [3,0,0,0]
+    let timeout: Vec<i32> = [(timeout_ms/1000).to_i32(),0,((timeout_ms%1000)*1000).to_i32(),0]
     require(System.option(fd,1,20,timeout,16)==0 && System.option(fd,1,21,timeout,16)==0)?
     require(System.connect(fd,address(host,port),16)==0)?
     let ssl=channel(ctx,fd)?

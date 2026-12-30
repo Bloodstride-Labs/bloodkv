@@ -6,6 +6,7 @@ namespace bloodkv
 pub const LOG_MAX: u64 = 100663296
 pub const HEADER: u64 = 38
 struct Journal {
+    quorum: Quorum = Quorum {}
     connected: bool = false
     ready: bool = true
     file: str
@@ -169,20 +170,7 @@ priv fn append_record(mut j: Journal, wire: [u8], chain: u32) needs { System } f
 }
 
 priv fn persist_change(db: Store, mut j: Journal, args: Vec<Vec<u8>>, now: i64) needs { System, std.sys.Fs } fails { Invalid } {
-    let op=text(args[0]).upper()
-    let step=if op=="MSET" || op=="MSETNX" { 2u64 } else { 1u64 }
-    let end=if step==2 || op=="DEL" { args.len() } else { 2u64 }
-    require(end<=args.len())?
-    let keys=Vec.new<Vec<u8>>()
-    let body=std.bytes.Bytes.new()
-    let i=1u64
-    while i<end {
-        if !keys.contains(args[i]) {
-            keys.push(args[i].clone())
-            encode_key(db,args[i],mut body)
-        }
-        i+=step
-    }
+    let body=change_bytes(db,args)?
     let wire=std.bytes.Bytes.new()
     let chain=frame_record(mut wire,body.view_of(),j.chain)?
     if j.size+wire.len()>LOG_MAX {
@@ -223,4 +211,22 @@ priv fn recover_aof(input: str, output: str, now: i64) needs { System, std.sys.F
     compact(db,mut result,now)?
     let _=System.close(result.fd)
     std.sys.Stdio.eprintln("Recovered $pos complete bytes into a new journal. Source unchanged.")
+}
+
+priv fn change_bytes(db: Store,args: Vec<Vec<u8>>) -> std.bytes.Bytes fails { Invalid } {
+    let op=text(args[0]).upper()
+    let step=if op=="MSET" || op=="MSETNX" { 2u64 } else { 1u64 }
+    let end=if step==2 || op=="DEL" { args.len() } else { 2u64 }
+    require(end<=args.len())?
+    let keys=Vec.new<Vec<u8>>()
+    let body=std.bytes.Bytes.new()
+    let i=1u64
+    while i<end {
+        if !keys.contains(args[i]) {
+            keys.push(args[i].clone())
+            encode_key(db,args[i],mut body)
+        }
+        i+=step
+    }
+    body
 }

@@ -1,0 +1,159 @@
+namespace bloodkv
+
+// A fixed voter set. A cluster is initialized once per member, in three
+// distinct private directories. Missing state never creates a new voter.
+@derive(std.Json)
+struct Member { host: str, port: u64, name: str }
+@derive(std.Json)
+struct Membership { group: str, voters: Vec<Member> }
+@derive(std.Json)
+struct Durable {
+    roster: str
+    node: u64
+    term: u64 = 0
+    vote: u64 = 0
+    committed: u64 = 0
+    last: u64 = 0
+    floor: u64 = 0
+    floor_term: u64 = 0
+}
+
+struct Quorum {
+    disk: Durable = Durable { roster:"",node:0 }
+    voters: Vec<Member> = []
+    key: Vec<u8> = []
+    next: Vec<u64> = []
+    retry: Vec<u64> = [0,0,0,0]
+    ctx: u64 = 0
+    leader: u64 = 0
+    election: u64 = 0
+    heartbeat: u64 = 0
+    applied: u64 = 0
+    receiving: u64 = 0
+    incoming: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+struct Entry { term: u64, effect: Vec<u8> }
+
+priv fn membership(path: str) -> Membership needs { std.sys.Fs } fails { Invalid } {
+    let cfg=try {
+        let raw=std.sys.Fs.read_text(path)?
+        std.json.decode<Membership>(raw)?
+    } catch { _ => fail Invalid {} }
+    require(std.json.encode(cfg).len()<=8192 && cfg.group.len()>=16 && cfg.group.len()<=128 && cfg.voters.len()==3)?
+    for i in 0..3u64 {
+        let a=cfg.voters[i]
+        require(ipv4(a.host)?!=0 && a.port>0 && a.port<=65535 && !a.name.is_empty())?
+        for n in 0..i {
+            let b=cfg.voters[n]
+            require(a.host!=b.host || a.port!=b.port)?
+        }
+    }
+    cfg
+}
+
+priv fn directory_sync(path: str) needs { System } fails { Invalid } {
+    let fd=System.open(z(path),0xb0000,0)
+    require(fd>=0)?
+    defer { let _=System.close(fd) }
+    require(System.sync(fd)==0)?
+}
+
+priv fn durable_file(path: str, data: [u8]) needs { System,std.sys.Fs } fails { Invalid } {
+    let pending="quorum/.pending"
+    let wire=std.bytes.Bytes.with_capacity(data.len()+4)
+    wire.push_u32_le(checksum(0,data))
+    wire.push_bytes(data)
+    try {
+        std.sys.Fs.write_durable(pending,wire.view_of(),.Stable)?
+        std.sys.Fs.rename(pending,path)?
+    } catch { std.sys.IoError { .. } => fail Invalid {} }
+    directory_sync("quorum")?
+}
+
+priv fn checked_file(path: str, limit: u64) -> Vec<u8> needs { System,std.sys.Fs } fails { Invalid } {
+    let stat=try { std.sys.Fs.lstat(path)? } catch { _ => fail Invalid {} }
+    require(stat.kind is .File && stat.len>=4 && stat.len<=limit && (stat.mode&63)==0)?
+    let raw=try { std.sys.Fs.read(path)? } catch { _ => fail Invalid {} }
+    require(raw.len()>=4 && u32le(raw,0)==checksum(0,raw[4..raw.len()]))?
+    raw[4..raw.len()].to_vec()
+}
+
+priv fn save_term(state: Durable) needs { System,std.sys.Fs } fails { Invalid } {
+    durable_file("quorum/state",std.bytes.of_str(std.json.encode(state)))?
+}
+
+priv fn initialize(path: str, node: u64) needs { System,std.sys.Fs } fails { Invalid } {
+    let cfg=membership(path)?
+    require(node>=1 && node<=3)?
+    let _=System.mask(63)
+    try { std.sys.Fs.create_dir_mode("quorum",448)? } catch { _ => fail Invalid {} }
+    directory_sync(".")?
+    save_term(Durable { roster:std.json.encode(cfg),node })?
+}
+
+priv fn read_entry(i: u64) -> Entry needs { System,std.sys.Fs } fails { Invalid } {
+    let payload=checked_file("quorum/log-$i",MAX_FRAME)?
+    let f=try { parse(payload,0)? } catch { Partial {} => fail Invalid {}, _ => ? }
+    require(f.next==payload.len() && f.args.len()==3 && text(f.args[0])=="$i")?
+    let term=std.text.parse_u64(text(f.args[1])) ?? 0
+    require(term>0)?
+    Entry { term,effect:f.args[2].clone() }
+}
+
+priv fn term_at(q: Quorum, i: u64) -> u64 needs { System,std.sys.Fs } fails { Invalid } {
+    require(i>=q.disk.floor && i<=q.disk.last)?
+    if i==q.disk.floor { return q.disk.floor_term }
+    read_entry(i)?.term
+}
+
+priv fn append_vote_log(mut q: Quorum, item: Entry) needs { System,std.sys.Fs } fails { Invalid } {
+    require(q.disk.last-q.disk.floor<8192)?
+    let i=q.disk.last+1
+    require(item.term>0 && item.term<=q.disk.term && item.effect.len()<=MAX_VALUE)?
+    let wire=std.bytes.Bytes.new()
+    request(mut wire,[std.bytes.of_str("$i"),std.bytes.of_str("${item.term}"),item.effect.clone()])
+    // Publish the entry before the pointer. An orphan after a crash is
+    // invisible until overwritten. The caller never acknowledges it.
+    durable_file("quorum/log-$i",wire.view_of())?
+    q.disk.last=i
+    save_term(q.disk)?
+}
+
+priv fn apply_committed(mut db: Store,mut q: Quorum) needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
+    while q.applied<q.disk.committed {
+        let item=read_entry(q.applied+1)?
+        if !item.effect.is_empty() {
+            try { replay_batch(mut db,item.effect,now_ms())? } catch {
+                Partial {} => fail Invalid {}, _ => ?
+            }
+        }
+        q.applied+=1
+    }
+    db.dirty=false
+}
+
+priv fn restore_committed(mut db: Store,mut q: Quorum) needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
+    db=empty("")
+    q.applied=q.disk.floor
+    if q.applied>0 {
+        let image=checked_file("quorum/image-${q.applied}",50331660)?
+        try { restore(mut db,image,now_ms())? } catch { Partial {} => fail Invalid {}, _ => ? }
+    }
+    apply_committed(mut db,mut q)?
+}
+
+priv fn read_state(cfg: Membership,node: u64) -> Durable needs { System,std.sys.Fs } fails { Invalid } {
+    let data=checked_file("quorum/state",65536)?
+    let state=try { std.json.decode<Durable>(text(data))? } catch { _ => fail Invalid {} }
+    require(state.node==node && node>=1 && node<=3 && state.roster==std.json.encode(cfg))?
+    require(state.vote<=3 && state.floor<=state.committed && state.committed<=state.last)?
+    require(state.floor_term<=state.term && state.last-state.floor<=8192)?
+    let prev=state.floor_term
+    for i in state.floor..state.last {
+        let term=read_entry(i+1)?.term
+        require(term>=prev && term<=state.term)?
+        prev=term
+    }
+    state
+}

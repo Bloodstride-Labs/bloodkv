@@ -23,3 +23,7 @@ password
 *.rewrite
 *.source
 *.pending
+
+# Node-local data and keys
+quorum/
+*.secret
