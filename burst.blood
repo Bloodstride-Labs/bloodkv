@@ -8,7 +8,13 @@ priv fn close_reads(previous: u64, now: u64) -> bool {
 
 priv fn vote_window(q: Quorum) -> u64 needs { std.sys.Clock } {
     if !q.adaptive { return q.spin_ns }
-    if close_reads(q.previous_read,std.sys.Clock.now()) { return if q.local { 95000u64 } else { 65000u64 } }
+    if close_reads(q.previous_read,std.sys.Clock.now()) {
+        if q.local { return 95000 }
+        // A recent long network round trip is unlikely to complete in the
+        // polling window. Read the new reply on the ordinary socket path.
+        if q.last_rpc_voter!=0 && q.probe_latency[q.last_rpc_voter]>500000 { return 0 }
+        return 65000
+    }
     0
 }
 
@@ -45,7 +51,7 @@ priv fn tcp_wait(idle: u64,leader: bool,penalty: u64) -> i64 {
     gap.to_i64()
 }
 
-priv fn poll_burst(mut q: Quorum,mut events: [i32],total: u64) -> i32 needs { System,std.sys.Clock } {
+priv fn poll_burst(mut q: Quorum,mut events: [i32],total: u64,queue: i32,mut batch: [i32]) -> i32 needs { System,std.sys.Clock } {
     let now=std.sys.Clock.now()
     let window=q.spin_ns
     if q.adaptive {
@@ -70,7 +76,11 @@ priv fn poll_burst(mut q: Quorum,mut events: [i32],total: u64) -> i32 needs { Sy
     if window==0 { return 0 }
     let until=now+window
     while std.sys.Clock.now()<until {
-        let rc=System.poll(mut events,total,0)
+        // Switch to the registered event queue when scanning idle sockets
+        // would dominate each iteration. Keep the short descriptor path
+        // for small sets and when epoll is unavailable.
+        let rc=if queue>=0 && !q.local && total>=8 { collect_events(queue,mut batch,mut events,total,0) }
+            else { System.poll(mut events,total,0) }
         if rc!=0 { return rc }
     }
     0
@@ -99,4 +109,13 @@ test "TCP waits track idle gaps without carrying a sample across a pause" {
     observe_idle(mut q,1500000)
     assert q.late_ns==0
     assert q.idle_ns==0 && tcp_wait(0,true,0)==0 && tcp_wait(999999,false,0)==135000
+}
+
+test "slow TCP confirmations block without bypassing the read protocol" {
+    provide { std.sys.Host,System } {
+        let q=Quorum {adaptive:true,previous_read:std.sys.Clock.now(),last_rpc_voter:2}
+        q.probe_latency[2]=700000
+        assert vote_window(q)==0
+        assert q.rpc_checks==0 && q.local_checks==0
+    }
 }

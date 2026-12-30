@@ -10,6 +10,11 @@ struct Probe {
     frame: std.bytes.Bytes = std.bytes.Bytes.new()
     grouped: std.bytes.Bytes = std.bytes.Bytes.new()
     expected: std.bytes.Bytes = std.bytes.Bytes.new()
+    offer: std.bytes.Bytes = std.bytes.Bytes.new()
+    accepted: std.bytes.Bytes = std.bytes.Bytes.new()
+    compact: std.bytes.Bytes = std.bytes.Bytes.new()
+    // 0 unknown, 1 full frames only, 2 explicitly negotiated for this link.
+    mode: Vec<u8> = [0,0,0,0]
 }
 
 priv fn current_probe(q: Quorum) -> bool {
@@ -29,7 +34,15 @@ priv fn prepare_probe(mut q: Quorum) {
         bytes:std.bytes.of_str("batch")})
     let expected=std.bytes.Bytes.new()
     request(mut expected,[std.bytes.of_str("$term"),[49],std.bytes.of_str("$index")])
-    q.probe=Probe { term,index,leader,frame,grouped,expected }
+    let offer=if !q.local && leader==q.disk.node {
+        encode_packet(q,Packet {op:"append",from:leader,term,prev:index,prior:term,commit:index,
+            bytes:std.bytes.of_str("read/1")})
+    } else { std.bytes.Bytes.new() }
+    let accepted=std.bytes.Bytes.new()
+    request(mut accepted,[std.bytes.of_str("$term"),std.bytes.of_str("R1"),std.bytes.of_str("$index")])
+    let compact=std.bytes.Bytes.new()
+    request(mut compact,[std.bytes.of_str("BKV.R1"),std.bytes.of_str("$term"),std.bytes.of_str("$index")])
+    q.probe=Probe { term,index,leader,frame,grouped,expected,offer,accepted,compact }
 }
 
 // The normal authenticated path primes this only after applying the log.
@@ -49,8 +62,28 @@ priv fn fast_heartbeat(mut q: Quorum, input: [u8],mut out: std.bytes.Bytes) -> b
     true
 }
 
-priv fn probe_vote(stream: Stream, p: Probe, spin_ns: u64, grouped: bool) -> Answer needs { System,std.sys.Clock } fails { Invalid } {
+// An authenticated empty append binds one incoming TLS connection to
+// one leader, term and applied index. A binding grants no read by itself.
+@derive(Copy)
+struct ReadBinding { leader: u64 = 0,term: u64 = 0,index: u64 = 0 }
+
+priv fn matches_read(q: Quorum,b: ReadBinding,input: [u8]) -> bool {
+    b.leader!=0 && b.leader==q.leader && b.leader!=q.disk.node &&
+        b.term==q.disk.term && b.index==q.disk.last && current_probe(q) &&
+        !q.flushing && q.receiving==0 && input.len()==q.probe.compact.len() &&
+        input==q.probe.compact.view_of()
+}
+
+priv fn compact_read(mut q: Quorum,b: ReadBinding,input: [u8]) -> bool needs { System,std.sys.Clock } fails { Invalid } {
+    if !matches_read(q,b,input) || term_at(q,q.disk.last)?!=q.disk.term { return false }
+    if q.election<std.sys.Clock.now()+2400000000 { delay_election(mut q)? }
+    true
+}
+
+priv fn probe_vote(stream: Stream,mut p: Probe,spin_ns: u64,grouped: bool,mode: u8,to: u64) -> Answer needs { System,std.sys.Clock } fails { Invalid } {
     if grouped { send_all(stream,p.grouped.view_of())? }
+    else if mode==2 { send_all(stream,p.compact.view_of())? }
+    else if mode==0 { send_all(stream,p.offer.view_of())? }
     else { send_all(stream,p.frame.view_of())? }
     if spin_ns!=0 {
         // At the deadline the usual bounded TLS read takes over.
@@ -61,6 +94,26 @@ priv fn probe_vote(stream: Stream, p: Probe, spin_ns: u64, grouped: bool) -> Ans
     let buf=[0u8;128]
     let n=read_stream(stream,mut buf)
     require(n>0)?
+    // No following command can be in flight on this stream. Reassemble
+    // a fragmented R1 answer before consulting the ordinary parser.
+    if mode==0 {
+        while n.to_u64()<p.accepted.len() && System.compare(buf,p.accepted.view_of(),n.to_u64())==0 {
+            let tail=[0u8;128]
+            let got=read_stream(stream,mut tail)
+            require(got>0 && n+got<=128)?
+            for i in 0..got.to_u64() { buf[n.to_u64()+i]=tail[i] }
+            n+=got
+        }
+    }
+    // A peer from before read/1 accepts the empty append and returns
+    // its ordinary reply. Only an exact R1 response enables shorter frames.
+    if mode==0 {
+        p.mode[to]=1
+        if n.to_u64()==p.accepted.len() && System.compare(buf,p.accepted.view_of(),n.to_u64())==0 {
+            p.mode[to]=2
+            return Answer { term:p.term,ok:true,hint:p.index }
+        }
+    }
     if n.to_u64()==p.expected.len() && System.compare(buf,p.expected.view_of(),n.to_u64())==0 {
         return Answer { term:p.term,ok:true,hint:p.index }
     }
@@ -92,5 +145,32 @@ test "the empty append codec is scoped to one applied prefix and term" {
         q.applied=7
         q.disk.term=4
         assert !fast_heartbeat(mut q,frame,mut out)?
+    }
+}
+
+test "a compact confirmation requires the bound live prefix and sender" {
+    provide { std.sys.Host,System } {
+        let q=Quorum {leader:1,applied:7,key:[7,11],disk:Durable {roster:"test",node:2,term:4,
+            floor:7,floor_term:4,last:7,committed:7}}
+        prepare_probe(mut q)
+        let b=ReadBinding {leader:1,term:4,index:7}
+        let data=q.probe.compact.view_of().to_vec()
+        assert compact_read(mut q,b,data)?
+        assert !matches_read(q,ReadBinding {},data)
+        assert !matches_read(q,ReadBinding {leader:3,term:4,index:7},data)
+        assert !matches_read(q,ReadBinding {leader:1,term:4,index:8},data)
+        assert !matches_read(q,ReadBinding {leader:1,term:3,index:7},data)
+        q.flushing=true
+        assert !matches_read(q,b,data)
+        q.flushing=false
+        q.receiving=1
+        assert !matches_read(q,b,data)
+        q.receiving=0
+        data[0]=0
+        assert !matches_read(q,b,data)
+        q.probe.mode[1]=2
+        q.disk.term=5
+        prepare_probe(mut q)
+        assert q.probe.mode[1]==0
     }
 }

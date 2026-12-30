@@ -112,6 +112,29 @@ The TCP scheduler measures the gap between completing a response and readiness f
 
 For a longer test with one replica offline, run `python3 tests/degraded.py --count 3072` from a built checkout on a disposable Linux machine. This exercises a delayed follower checkpoint with forced TCP peers and checks rejoin, leader loss and cold recovery. The trace lives in a temporary test directory. Use a separate machine or store for any concurrent load. Never point the fixture at an existing database.
 
+## Compact TCP confirmations in 0.11.0
+
+On the TCP path a leader can send an authenticated empty append with the optional payload `read/1`. This passes the same peer credential, membership, term and prefix checks as a full heartbeat. A compatible voter that has applied this exact current-term prefix can reply with `R1` in the status field. The incoming stream is then bound to the sender, term and log index. An ordinary success confirms the current request but keeps full messages on that connection for this prefix. A client AUTH or a second TLS connection cannot borrow the binding.
+
+For each new serial GET the leader sends `BKV.R1` with the term and index on this stream after admission. The voter checks the complete frame, live role and sender, term, applied and committed log, flush state and absence of a snapshot transfer. The ordinary response still carries the matching term and prefix. Exactly one RPC may be outstanding per voter link. A reconnect or prefix change requires a fresh negotiation. No time-based lease, vote reuse or additional client pipeline is involved. The normal write and checkpoint paths keep the existing durable majority rules.
+
+The leader reports the following cumulative counters in `INFO replication`.
+
+- `rpc_read_checks` counts successful read barriers that used network replies.
+- `compact_read_checks` counts those confirmed with negotiated short requests. A full negotiation is excluded.
+- `probe_request_bytes` sums intended RESP bytes for optimized probes, including negotiation, full probes, grouped probes and failed attempts. It excludes TLS, TCP, replies, routine heartbeats and catch-up. Compare counter differences on a stable, isolated leader.
+- Check `local_read_checks`, `pipeline_gets` and `pipeline_groups` for changes when validating a serial run.
+
+Use a temporary Linux test machine after building the binaries. The optional previous executable must be a trusted 0.10.2 build. Tests use temporary stores, TLS certificates and credentials.
+
+~~~sh
+python3 tests/read_binding.py
+python3 tests/read_binding.py --previous /path/to/0.10.2/bloodkv
+EPOCHS=4 python3 tests/live_reads.py --peer-tcp
+~~~
+
+The [binding test](tests/read_binding.py) checks fragmentation, stale prefixes, client isolation and loss of the last reachable follower. The [continuous read test](tests/live_reads.py) pauses leaders during concurrent reads and updates. This checks observed executions and does not constitute a consensus proof.
+
 ## Disk exhaustion in 0.10.2
 
 If a voter runs out of space after writing part of a new entry, it rolls back only its own incomplete append. The observed file length must match the known starting size plus the exact number of bytes written. The voter tries to sync that rollback and stops without acknowledging the operation. Other voters can progress if a durable majority remains available. With only one functioning voter, clients must reconcile unknown write outcomes after recovery.

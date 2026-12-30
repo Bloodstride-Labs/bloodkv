@@ -2,9 +2,11 @@
 
 A key-value server and command-line client written in Blood. Use it to exercise Redis-style string commands, local caching, expiry and counters with an existing RESP2 client.
 
-**Experimental 0.10.2 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+**Experimental 0.11.0 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 ## Single TCP reads and storage stalls
+
+Version 0.11.0 negotiates shorter read requests on an authenticated TLS connection to a voter. A serial GET still waits for a new matching response. An older voter continues to receive full requests. The [read confirmation guide](CLUSTER.md#compact-tcp-confirmations-in-0110) covers compatibility, metrics and failure tests. Use [the comparison procedure](benchmarks/CONFIRM.md) to compare the new release with 0.10.2, Redis and Valkey. Smaller requests alone do not guarantee lower latency or CPU time.
 
 Version 0.10.2 protects the previous voter journal prefix on a short append followed by a write error. Affected voters stop and require a restart after space is restored. See [disk exhaustion](CLUSTER.md#disk-exhaustion-in-0102).
 
@@ -46,7 +48,7 @@ Download the bloodkv-linux-amd64 artifact from a successful main run, extract it
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./bloodkv_0.10.2_amd64.deb
+sudo apt install ./bloodkv_0.11.0_amd64.deb
 mkdir -m 700 cache-demo
 cd cache-demo
 bloodkv serve --port 6380 --snapshot cache.bkv

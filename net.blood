@@ -71,7 +71,7 @@ extern service System {
 // Queued bytes across clients are separate from the key payload limit.
 // Buffers larger than 64 KiB are released after drain.
 pub const QUEUE_LIMIT: u64 = 16777216
-struct Peer { fd: i32, tls: u64, ready: bool, want: i32, inbox: std.bytes.Bytes, outbox: std.bytes.Bytes, quitting: bool, authenticated: bool, last: u64, raft_only: bool = false, armed: i32 = 0 }
+struct Peer { fd: i32, tls: u64, ready: bool, want: i32, inbox: std.bytes.Bytes, outbox: std.bytes.Bytes, quitting: bool, authenticated: bool, last: u64, raft_only: bool = false, armed: i32 = 0, binding: ReadBinding = ReadBinding {} }
 
 priv fn z(s: str) -> Vec<u8> { let v=std.bytes.of_str(s);v.push(0);v }
 priv fn address(host: u32, port: u64) -> Vec<u8> {
@@ -119,6 +119,16 @@ priv fn consume(mut db: Store,mut c: Peer,secret: Vec<u8>,mut j: Journal,config:
         }
         let request_size=f.next-pos
         pos=f.next
+        // A TLS record may end inside a request. Evaluate the exact same
+        // frame after reassembly and never acknowledge an invalid binding.
+        if c.binding.leader!=0 && text(f.args[0])=="BKV.R1" {
+            if c.tls==0 || c.authenticated || pos!=c.inbox.len() ||
+                !compact_read(mut j.quorum,c.binding,c.inbox.view_range(pos-request_size,pos))? {
+                c.quitting=true
+                c.outbox.push_str("-ERR stale read binding\r\n")
+            } else { c.outbox.push_bytes(j.quorum.probe.expected.view_of()) }
+            break
+        }
         if j.quorum.disk.node>0 && text(f.args[0])=="BKV.RAFT" {
             peer_frame(mut db,mut j.quorum,f.args,mut c)?
             break
@@ -262,7 +272,7 @@ priv fn serve(mut db: Store,config: Options,secret: Vec<u8>,interval: u64,mut j:
         events[1]=1
         let ready=0i32
         if cluster && j.quorum.hot {
-            ready=poll_burst(mut j.quorum,mut events,total)
+            ready=poll_burst(mut j.quorum,mut events,total,queue,mut batch)
             j.quorum.hot=false
         }
         if ready==0 && queue>=0 { ready=wait_events(queue,mut batch,mut events,total) }
@@ -393,7 +403,13 @@ priv fn process_peer(mut db: Store,mut c: Peer,mut j: Journal,mut pending: u64,m
             let size=n.to_u64()
             let next=if buffered==0 && c.authenticated && j.ready && c.inbox.len()==0 { get_frame(db,buf[0..size],0,mut c.outbox,if c.tls==0 { fd } else { -1 }) } else { 0u64 }
             if j.quorum.disk.node!=0 && c.tls!=0 && c.inbox.len()==0 && c.outbox.len()==0 {
-                if fast_heartbeat(mut j.quorum,buf[0..size],mut c.outbox)? {
+                if c.binding.leader!=0 && !c.authenticated && compact_read(mut j.quorum,c.binding,buf[0..size])? {
+                    observe_idle(mut j.quorum,tick)
+                    j.quorum.hot=true
+                    keep=submit_read(mut c,stream,j.quorum.probe.expected.view_of())
+                    partial=c.outbox.len()>0
+                    next=size
+                } else if fast_heartbeat(mut j.quorum,buf[0..size],mut c.outbox)? {
                     observe_idle(mut j.quorum,tick)
                     j.quorum.hot= !j.quorum.adaptive || size!=j.quorum.probe.grouped.len()
                     next=size

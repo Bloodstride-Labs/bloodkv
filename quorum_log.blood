@@ -27,6 +27,8 @@ struct Quorum {
     confirmed_here: bool = false
     local_checks: u64 = 0
     rpc_checks: u64 = 0
+    compact_checks: u64 = 0
+    probe_bytes: u64 = 0
     extended_waits: u64 = 0
     announced_floor: u64 = 0
     expired_acks: u64 = 0

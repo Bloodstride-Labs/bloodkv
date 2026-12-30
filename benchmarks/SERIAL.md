@@ -62,7 +62,7 @@ Each table pools 40,960 observed latencies per engine. All 40,960 BloodKV GETs i
 
 ## Reproduce
 
-Use a disposable Ubuntu 24.04 amd64 VM with at least four available vCPUs, a full Git clone, the [build dependencies](../README.md), python3-redis, iproute2 and util-linux. The trusted benchmark script uses sudo to build a private network namespace and run the isolated test programs. It builds HEAD and 0.9.0 at 9759f52, then verifies the pinned Redis and Valkey downloads by checksum.
+Use a disposable Ubuntu 24.04 amd64 VM with at least four available vCPUs, a full Git clone, the [build dependencies](../README.md), python3-redis, iproute2 and util-linux. The trusted benchmark script uses sudo to build a private network namespace and run the isolated test programs. To repeat this historical comparison, first check out commit 71319a2. Its script builds that revision and 0.9.0 at 9759f52, then verifies the pinned Redis and Valkey downloads by checksum.
 
 ~~~sh
 bash benchmarks/ubuntu.sh /tmp/serial-read-results single
