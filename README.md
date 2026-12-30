@@ -6,7 +6,9 @@ A key-value server and command-line client written in Blood. Use it to exercise 
 
 ## Cluster performance
 
-[Single-client GET measurements](benchmarks/LOCAL.md) compare 0.8.0 with Redis 8.12.2, Valkey 9.2.2, the previous build and a TCP-only control. On one WSL2 host, the new default used 71–79% less server CPU per GET than 0.7.0. Its pooled p95, p99 and CPU per GET were lower than both references when switching between running clusters. In a second run starting a new cluster for each block, tail latency was higher than both and Redis used less CPU per GET. The older build also had a lower median.
+On a [separate Ubuntu runner](benchmarks/HOSTED.md), default BloodKV used 16.02 µs of server CPU per GET with a p95 of 52.16 µs and a p99 of 60.67 µs across 102,400 interleaved reads. All three figures were lower than Redis 8.12.2 and Valkey 9.2.2 in both runner layouts. These clusters placed all voters on one host.
+
+[WSL2 measurements](benchmarks/LOCAL.md) show why host and test layout matter. The default used 71–79% less CPU per GET than 0.7.0 there. Its interleaved CPU per GET, p95 and p99 were lower than both references, but in the fresh-cluster run tail latency was higher than both and Redis used less CPU per GET.
 
 [How confirmation works](CLUSTER.md#read-confirmation-in-080) explains the limits of the same-host optimization. The leader checks a live, revocable Linux lock held by a second voter for the matching term and applied log prefix. The normal authenticated RPC remains available on a miss. Use `--peer-tcp` on all voters to require peer traffic over TCP. Separate-host clusters use TCP automatically.
 

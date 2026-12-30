@@ -142,12 +142,14 @@ EPOCHS=4 python3 tests/live_reads.py
 python3 tests/read_index.py
 python3 tests/read_history.py --rounds 4 --count 256
 python3 tests/disk_boundaries.py
+python3 tests/snapshot_peak.py
 sudo unshare -n python3 tests/partition.py --hold 60
 ~~~
 
 - [Read index](tests/read_index.py) uses each scheduling mode, suspends both followers and checks the former leader after a replacement commits a new value.
 - [Continuous reads](tests/live_reads.py) requires a supported local filesystem. Three clients repeatedly read while a writer pauses the leader, waits for election and advances a monotone value on the replacement. The check rejects any value below the latest acknowledgement known at invocation or below that client's prior successful value. Failures during failover are counted separately.
 - [Read history](tests/read_history.py) orders completed operations on one non-expiring counter. It checks every pair of nonoverlapping intervals against the observed increment numbers and rejects a deliberately stale history. Leader changes occur between batches. Unknown outcomes after an in-flight failure require separate reconciliation.
+- [Snapshot pressure](tests/snapshot_peak.py) nearly fills the 32 MiB standalone store with 64 binary values. It keeps 63 additional TLS clients connected with unfinished writes through six saves. It checks rejection, kills the process and validates every saved value after reopening. VmHWM is an observation for that workload, not a worst-case memory bound.
 - [Storage boundaries](tests/disk_boundaries.py) discovers the actual file writes, syncs and renames on a disposable snapshot, append or rewrite. It repeats each case with an I/O error and a process kill, then reopens twice. This does not simulate a faulty controller or loss of the host page cache.
 - [Partitions](tests/partition.py) disconnects a leader in a new, empty Linux network namespace. It then blocks one direction of peer traffic at a time while keeping direct clients connected. The hold value is in seconds for each one-way outage.
 - The [three-guest experiment](tests/power/README.md) uses separate virtual kernels and ext4 disks for abrupt shutdown. Use BKV_TEST_CLOCK_STEP to vary guest wall clocks. Expiry requires synchronized time. The guests still share one physical host.
