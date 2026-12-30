@@ -8,6 +8,8 @@ A key-value server and command-line client written in Blood. Use it to exercise 
 
 Version 0.10.1 measures idle time separately from request processing to adjust TCP wakeups for short bursts, checks every serial GET against a new peer response and waits for delayed durable acknowledgements under a shared deadline. See [the single-read experiment](benchmarks/SERIAL.md) and [the recovery policy](CLUSTER.md#storage-stalls-in-0100). A network round trip to a second voter costs CPU and latency. The earlier pipeline numbers describe a different workload.
 
+On the Ubuntu runner, one outstanding 1 KiB GET over verified TLS used 68.18 µs of server CPU, with p95 of 54.97 µs and p99 of 74.80 µs. Versus 0.9.0 this reduced CPU per GET by 9% and both tail latencies by about 20% in that direct TLS test. Redis and Valkey led all three metrics. The redis-py and WSL2 results show different trade-offs. See [all four measurements](benchmarks/SERIAL.md#measured-results) before choosing a deployment.
+
 ## Earlier cluster performance
 
 In the [Ubuntu TCP-only comparison](benchmarks/TCP_RESULTS.md), at 256 GETs per pipeline, BloodKV used 1.08 µs of server CPU per key. P95 and p99 for the entire direct TLS batch were 341 and 417 µs. All three were lower than Redis and Valkey in that test. Serial GET cost more CPU than both. Consult both client layouts and the WSL2 measurements before choosing a batch size. Each cluster used separate network namespaces on a single host.

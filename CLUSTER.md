@@ -122,6 +122,19 @@ Inspect `INFO replication` for `extended_ack_waits` (rounds that needed the extr
 
 Run `python3 tests/storage_stall.py` on a disposable Ubuntu machine with strace and python3-redis. One voter is offline. The other delays a real journal flush or checkpoint sync. The test checks the leader term, two log positions and retained state across restart. An intentionally late reply must be refused and the next operation must use a fresh connection. [Test source](tests/storage_stall.py).
 
+### Reproducing pressure and recovery
+
+In 0.9.0, with one voter down, delaying the remaining follower's first checkpoint sync by 850 ms caused a lost majority on increment 254. Delaying the journal flush could give an unknown outcome. The new test in 0.10.1 kept the original term during the 850 ms pauses. A separate 2.2-second stall exceeded the response budget. The leader stepped down and reported an unknown outcome. The test checks a different write after recovery to detect reuse of an expired reply.
+
+On a disposable Linux system with the dependencies above, run the following from the repository root after building. The five-minute cart test uses eight concurrent clients and a separate three-voter group. Neither command uses an existing store.
+
+~~~sh
+python3 tests/degraded.py --count 3072
+ENGINE="$PWD/out/bloodkv" python3 tests/cart_load.py
+~~~
+
+On WSL2 with both tests running concurrently, [the degraded group](tests/degraded.py) completed 3,072 increments, crossing 12 checkpoints with four injected 850 ms pauses. The leader stayed in term 1. The absent voter rejoined, then the group passed replacement and cold restart checks. [The cart workload](tests/cart_load.py) completed 58,624 multi-key updates in five minutes. It checked the latest 64 carts per client, including receipts and totals, after failover and again after full restart. These are recovery checks on one machine. The workload counts are specific to that run. A lost majority, persistent I/O errors or longer stalls can still stop progress.
+
 ## TCP reads in 0.9.0
 
 All non-loopback memberships use TCP. Set `--peer-tcp` on all voters to disallow the local transport entirely. TLS, host verification, separate client and peer secrets, fixed membership and the durable write majority are unchanged.
