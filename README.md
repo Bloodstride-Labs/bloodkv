@@ -6,6 +6,8 @@ A key-value server and command-line client written in Blood. Use it to exercise 
 
 ## Cluster performance
 
+In the [Ubuntu TCP-only comparison](benchmarks/TCP_RESULTS.md), at 256 GETs per pipeline, BloodKV used 1.08 µs of server CPU per key. P95 and p99 for the entire direct TLS batch were 341 and 417 µs. All three were lower than Redis and Valkey in that test. Serial GET cost more CPU than both. Consult both client layouts and the WSL2 measurements before choosing a batch size. Each cluster used separate network namespaces on a single host.
+
 BloodKV 0.9.0 groups complete, adjacent GETs already received from a TCP client. A pipeline can share one new majority check without changing the reply order. A serial request still needs its own confirmation. [Run the TCP comparison](benchmarks/TCP.md) and see [read grouping and follower selection](CLUSTER.md#tcp-reads-in-090) for the boundaries. Add `--peer-tcp` to each server to force TCP even for a local cluster.
 
 ### Earlier co-located measurements
