@@ -4,10 +4,12 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 base=09cabfa86eb79ab7ca6204cbed8aae9695852112
 mode=${2:-local}
-if [[ $mode == tcp ]];then
+if [[ $mode == single ]];then
+    base=9759f52c415d453b83b1e776b99d8669e417e449
+elif [[ $mode == tcp ]];then
     base=a7036e2d5f7dc937d96b584ec02b2a90b2417347
 elif [[ $mode != local ]];then
-    echo "Choose local or tcp" >&2
+    echo "Choose local, tcp or single" >&2
     exit 2
 fi
 results=$(realpath -m "$1")
@@ -31,14 +33,19 @@ tar -xzf valkey.tgz -C valkey
 for tree in previous current; do
     (cd "$tree"; sh scripts/build.sh)
 done
-if [[ $mode == tcp ]]; then
+if [[ $mode == tcp || $mode == single ]]; then
     args=(--engine "$tmp/current/out/bloodkv" --previous "$tmp/previous/out/bloodkv"
         --redis "$tmp/redis/usr/bin/redis-server" --valkey "$tmp/valkey/valkey-9.2.2-noble-x86_64/bin/valkey-server"
-        --rounds 12 --serial 1024 --batches 96 --depths 1 64 256 512)
+        )
+    if [[ $mode == single ]];then
+        args+=(--rounds 80 --serial 512 --depths 1)
+    else
+        args+=(--rounds 12 --serial 1024 --batches 96 --depths 1 64 256 512)
+    fi
     for driver in wire client; do
         extra=()
         if [[ $driver == wire ]];then extra=(--wire);fi
-        sudo unshare -n /usr/bin/python3 -B -u current/benchmarks/network_reads.py "${args[@]}" "${extra[@]}" --out "$results/tcp-$driver.json"
+        sudo unshare -n /usr/bin/python3 -B -u current/benchmarks/network_reads.py "${args[@]}" "${extra[@]}" --out "$results/$mode-$driver.json"
     done
     exit
 fi

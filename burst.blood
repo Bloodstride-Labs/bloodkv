@@ -8,7 +8,7 @@ priv fn close_reads(previous: u64, now: u64) -> bool {
 
 priv fn vote_window(q: Quorum) -> u64 needs { std.sys.Clock } {
     if !q.adaptive { return q.spin_ns }
-    if close_reads(q.previous_read,std.sys.Clock.now()) { return 95000 }
+    if close_reads(q.previous_read,std.sys.Clock.now()) { return if q.local { 95000u64 } else { 180000u64 } }
     0
 }
 
@@ -19,6 +19,17 @@ priv fn burst_budget(spacing: u64) -> u64 {
     150000+spacing*3/2
 }
 
+// Adjust only the wait strategy. These values never authorize a read.
+priv fn tcp_wait(spacing: u64,leader: bool) -> i64 {
+    if leader {
+        if spacing<=200000 { return 0 }
+        if spacing<=450000 { return 40000 }
+        return 100000
+    }
+    if spacing>300000 { return 125000 }
+    (spacing/4).to_i64()
+}
+
 priv fn poll_burst(mut q: Quorum,mut events: [i32],total: u64) -> i32 needs { System,std.sys.Clock } {
     let now=std.sys.Clock.now()
     let window=q.spin_ns
@@ -27,16 +38,14 @@ priv fn poll_burst(mut q: Quorum,mut events: [i32],total: u64) -> i32 needs { Sy
         q.previous_read=now
         if !close_reads(previous,now) { return 0 }
         let spacing=now-previous
-        window=burst_budget(spacing)
-        // Do not spend a core polling between distant TCP operations.
-        // An interactive burst can still use a prompt wakeup on both ends.
-        if !q.local && spacing>=350000 { return 0 }
-        // Sleep through the start of a gap. The descriptor set includes
-        // every connection and the listener, so input can wake us early.
-        if q.leader!=q.disk.node {
-            // Only the follower takes this nap. Two successive kernel
-            // wakeups can otherwise delay the same client round trip.
-            let gap=if spacing>220000 { 65000i64 } else { 48000i64 }
+        window=if q.local { burst_budget(spacing) }
+            else if spacing<150000 { 300000u64 } else { 550000u64 }
+        // Sleep on the entire descriptor set through part of a measured
+        // gap. Traffic can wake the poll early. Idle servers do not spin.
+        let gap=if !q.local { tcp_wait(spacing,q.leader==q.disk.node) }
+            else if q.leader==q.disk.node { 0i64 }
+            else if spacing>220000 { 65000i64 } else { 48000i64 }
+        if gap>0 {
             let rc=System.timed_poll(mut events,total,[0,gap],0)
             if rc!=0 { return rc }
         }
@@ -57,4 +66,10 @@ test "a lone read, idle gap or stale clock sample never arms a burst" {
     assert !close_reads(500,1000501)
     assert burst_budget(0)==150000 && burst_budget(100000)==300000
     assert burst_budget(200000)==450000 && burst_budget(1000000)==450000
+}
+
+test "TCP polling stays bounded across changes of cadence" {
+    assert tcp_wait(90000,true)==0 && tcp_wait(90000,false)==22500
+    assert tcp_wait(340000,true)==40000 && tcp_wait(600000,true)==100000
+    assert tcp_wait(450000,false)==125000
 }

@@ -2,9 +2,13 @@
 
 A key-value server and command-line client written in Blood. Use it to exercise Redis-style string commands, local caching, expiry and counters with an existing RESP2 client.
 
-**Experimental 0.9.0 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+**Experimental 0.10.0 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
-## Cluster performance
+## Single TCP reads and storage stalls
+
+Version 0.10.0 adjusts TCP wakeups for short bursts, checks every serial GET against a new peer response and waits for delayed durable acknowledgements under a shared deadline. See [the single-read experiment](benchmarks/SERIAL.md) and [the recovery policy](CLUSTER.md#storage-stalls-in-0100). A network round trip to a second voter costs CPU and latency. The earlier pipeline numbers describe a different workload.
+
+## Earlier cluster performance
 
 In the [Ubuntu TCP-only comparison](benchmarks/TCP_RESULTS.md), at 256 GETs per pipeline, BloodKV used 1.08 µs of server CPU per key. P95 and p99 for the entire direct TLS batch were 341 and 417 µs. All three were lower than Redis and Valkey in that test. Serial GET cost more CPU than both. Consult both client layouts and the WSL2 measurements before choosing a batch size. Each cluster used separate network namespaces on a single host.
 
@@ -38,7 +42,7 @@ Download the bloodkv-linux-amd64 artifact from a successful main run, extract it
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./bloodkv_0.9.0_amd64.deb
+sudo apt install ./bloodkv_0.10.0_amd64.deb
 mkdir -m 700 cache-demo
 cd cache-demo
 bloodkv serve --port 6380 --snapshot cache.bkv

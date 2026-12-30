@@ -106,6 +106,16 @@ sudo unshare -n /usr/bin/python3 tests/partition.py
 
 [Cluster transitions](quorum.blood) · [Peer protocol](quorum_rpc.blood) · [Durable state](quorum_log.blood) · [Voter log](quorum_wal.blood) · [Group commit](group_commit.blood) · [Checkpoints](quorum_snapshot.blood) · [Client routing](cluster_client.blood)
 
+## Storage stalls in 0.10.0
+
+After the leader flushes its own entry it observes all contacted followers together using a single monotonic deadline. For the first 500 ms it collects available acknowledgements. If no voter has confirmed the required prefix, pending requests may continue up to 1.6 seconds total after the local flush. This is below the minimum 2.4-second election interval. It is a response budget, not an end-to-end request timeout. Connecting, transmitting, local storage, catch-up and scheduler delays can take additional time.
+
+The leader checks response framing, success, term and the acknowledged log prefix. A higher term forces a step-down. Partial TLS responses never count. Expired or malformed responses close the link before any subsequent RPC. No client mutation is replayed. A read immediately after compaction can advance a follower's committed prefix and cause a snapshot write, so it uses the same bounded acknowledgement collector until the checkpoint is announced.
+
+Inspect `INFO replication` for `extended_ack_waits` (rounds that needed the extra window) and `expired_acks` (pending links discarded at the end of a round, including cancellation). Rising values warrant investigation of storage and network delays. A timeout never counts as success. A missing reply or TRYAGAIN can still mean a mutation reached durable storage. Check the outcome before retrying.
+
+Run `python3 tests/storage_stall.py` on a disposable Ubuntu machine with strace and python3-redis. One voter is offline. The other delays a real journal flush or checkpoint sync. The test checks the leader term, two log positions and retained state across restart. An intentionally late reply must be refused and the next operation must use a fresh connection. [Test source](tests/storage_stall.py).
+
 ## TCP reads in 0.9.0
 
 All non-loopback memberships use TCP. Set `--peer-tcp` on all voters to disallow the local transport entirely. TLS, host verification, separate client and peer secrets, fixed membership and the durable write majority are unchanged.

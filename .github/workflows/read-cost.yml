@@ -5,8 +5,8 @@ on:
       layout:
         description: Read comparison
         type: choice
-        options: [tcp, local]
-        default: tcp
+        options: [single, tcp, local]
+        default: single
   pull_request:
     paths:
       - '.github/workflows/read-cost.yml'
@@ -30,9 +30,9 @@ jobs:
           sudo apt-get install -y clang lld openssl libssl-dev zlib1g-dev iproute2 redis-tools python3-redis
           sh scripts/compiler.sh "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
-      - name: Compare default TCP reads without a speed threshold
+      - name: Compare TCP reads without a speed threshold
         env:
-          LAYOUT: ${{ inputs.layout || 'tcp' }}
+          LAYOUT: ${{ inputs.layout || 'single' }}
         run: bash benchmarks/ubuntu.sh "$RUNNER_TEMP/read-samples" "$LAYOUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
