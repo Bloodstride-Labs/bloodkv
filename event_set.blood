@@ -15,7 +15,11 @@ priv fn open_events(main_fd: i32, auxiliary: i32) -> i32 needs { System } {
 }
 
 priv fn wait_events(queue: i32, mut batch: [i32], mut events: [i32], total: u64) -> i32 needs { System } {
-    let n=System.notify_wait(queue,mut batch,total.to_i32(),40)
+    collect_events(queue,mut batch,mut events,total,40)
+}
+
+priv fn collect_events(queue: i32,mut batch: [i32],mut events: [i32],total: u64,timeout: i32) -> i32 needs { System } {
+    let n=System.notify_wait(queue,mut batch,total.to_i32(),timeout)
     if n<=0 { return n }
     for i in 0..n.to_u64() {
         let fd=batch[3*i+1]

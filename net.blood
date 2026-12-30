@@ -272,7 +272,7 @@ priv fn serve(mut db: Store,config: Options,secret: Vec<u8>,interval: u64,mut j:
         events[1]=1
         let ready=0i32
         if cluster && j.quorum.hot {
-            ready=poll_burst(mut j.quorum,mut events,total)
+            ready=poll_burst(mut j.quorum,mut events,total,queue,mut batch)
             j.quorum.hot=false
         }
         if ready==0 && queue>=0 { ready=wait_events(queue,mut batch,mut events,total) }

@@ -45,6 +45,7 @@ jobs:
           timeout 240 /usr/bin/python3 tests/read_index.py
           timeout 120 /usr/bin/python3 tests/tcp_pipeline.py
           timeout 120 /usr/bin/python3 tests/read_binding.py
+          EPOCHS=2 timeout 135 /usr/bin/python3 tests/live_reads.py --peer-tcp
           timeout 150 /usr/bin/python3 tests/read_history.py
           timeout 120 /usr/bin/python3 tests/quorum_fault.py
           timeout 150 /usr/bin/python3 tests/voter_wal.py

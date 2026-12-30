@@ -1,5 +1,6 @@
 """Assert a completed monotone write is never followed by a stale read during leader replacement."""
 
+import argparse
 import concurrent.futures
 import os
 import signal
@@ -12,7 +13,7 @@ from cluster import Group
 from tls import client
 
 
-def verify(g, epochs):
+def verify(g, epochs, tcp=False):
     for i in range(3):
         g.start(i)
     leader = g.leader(timeout=30)
@@ -81,7 +82,15 @@ def verify(g, epochs):
                     g.nodes[old].send_signal(signal.SIGCONT)
                 leader = g.leader(timeout=40)
                 assert int(g.clients[leader].get(key)) == ack
-                assert g.clients[leader].info("replication")["local_read_checks"] > 0
+                if tcp:
+                    for _ in range(12):
+                        assert int(g.clients[leader].get(key)) == ack
+                    status = g.info(leader)
+                    assert status["local_read_checks"] == 0
+                    assert status["compact_read_checks"] > 0
+                    assert status["pipeline_gets"] == 0
+                else:
+                    assert g.info(leader)["local_read_checks"] > 0
                 print(
                     "phase",
                     epoch + 1,
@@ -115,12 +124,15 @@ def verify(g, epochs):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--peer-tcp", action="store_true")
+    opts = parser.parse_args()
     cycles = int(os.getenv("EPOCHS", "4"))
     if not 1 <= cycles <= 30:
         raise ValueError("use one to thirty epochs")
     with tempfile.TemporaryDirectory() as home:
-        group = Group(home)
+        group = Group(home, server_args=("--peer-tcp",) if opts.peer_tcp else ())
         try:
-            verify(group, cycles)
+            verify(group, cycles, opts.peer_tcp)
         finally:
             group.close()
