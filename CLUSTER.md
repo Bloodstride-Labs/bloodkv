@@ -1,0 +1,83 @@
+# Three-voter clusters
+
+BloodKV 0.4.0 adds an experimental fixed-membership mode with automatic leader election and synchronous replication. A leader requires its own durable log entry and a durable acknowledgement from at least one of two other voters before replying to a successful mutation. A third node may lag. This is a separate mode from standalone append-only files and the asynchronous --replica-of protocol.
+
+Use trusted, private test systems. The implementation follows the election, replication and current-term commit rules in [Raft](https://raft.github.io/raft.pdf). It has not had an independent consensus or security review. The tests use separate processes and simulated partitions on one Linux machine. There is no supported live membership change, import of an existing standalone database, or recovery from loss of a majority of the durable stores.
+
+## Run three local voters
+
+For this demonstration install the Ubuntu package, Python 3 and OpenSSL, then use a new private directory as an ordinary user. The standalone CLI is also available from the extracted build. Use a different, random group identifier for every independent cluster.
+
+~~~sh
+umask 077
+mkdir cluster-demo && cd cluster-demo
+openssl rand -hex 32 > client.secret
+openssl rand -hex 32 > peer.secret
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+  -addext subjectAltName=DNS:localhost -keyout demo.key -out demo.crt
+python3 - <<'PY'
+import json, secrets
+members = [{"host":"127.0.0.1","port":p,"name":"localhost"} for p in (6381,6382,6383)]
+with open("members.json","x") as out:
+    json.dump({"group":secrets.token_hex(16),"voters":members},out)
+PY
+for id in 1 2 3
+do
+  mkdir "voter-$id"
+  (cd "voter-$id" && bloodkv init-cluster ../members.json "$id") || exit 1
+done
+~~~
+
+The order in members.json defines IDs 1, 2 and 3. Run init-cluster **once per new voter**. Never initialize a replacement empty store over a lost or damaged one. Keep the same voter directory and ID on every restart. The current directory holds a private quorum directory with voter state, a process lock, durable records and compacted images.
+
+Run this block from cluster-demo in three terminals, changing id to 1, 2 and 3 respectively. For a local demo all three share the temporary certificate. On separate hosts, use separate private keys, a trusted CA, and a matching certificate name for each member.
+
+~~~sh
+id=1
+cd "voter-$id"
+bloodkv serve --cluster ../members.json --node "$id" \
+  --tls-cert ../demo.crt --tls-key ../demo.key --peer-ca ../demo.crt \
+  --password-file ../client.secret --peer-key-file ../peer.secret
+~~~
+
+In a fourth terminal, from cluster-demo, use the cluster-aware CLI.
+
+~~~sh
+kv() {
+  bloodkv-cli --cluster members.json --tls-ca demo.crt --password-file client.secret "$@"
+}
+kv SET progress saved
+kv GET progress
+kv INFO replication
+~~~
+
+Stop the process reported as master. Keep the other two running. After the election, run `kv GET progress` and `kv INCR visits`. Restart the old process with its original command and existing directory. It should follow the new leader and catch up automatically. Keep the voter secret off client machines.
+
+## Client and failure behavior
+
+- The client probes for a current leader using verified TLS. It can retry discovery. It sends the requested command once. It never replays a mutation after a lost response.
+- A direct connection to a follower returns MOVED for data access if the leader is known. An election or loss of quorum can return CLUSTERDOWN. An ambiguous post-append failure returns TRYAGAIN or a disconnect. Reconcile application state before retrying a non-idempotent write such as INCR.
+- Direct INFO replication returns local role, leader ID, term, committed index, last log index and snapshot index. A role observation may be stale. PING is a liveness check. Neither assertion guarantees an active voting majority.
+- Cluster reads ask a fresh majority for confirmation. Leaders do not rely on an unexpired local-clock lease. Uncommitted changes are discarded from the serving state on acknowledgement failure. A later legitimate leader may still commit the entry, so an unknown result is not a rollback guarantee.
+- Votes, terms and commit pointers are persisted. Elections include a pre-vote and a current-term barrier entry. The leader periodically confirms authority, and an unavailable member does not count toward quorum. The election timeout is randomized from 2.4 to 4 seconds. Discovery, disk flush and network delays can make observed failover longer.
+- Committed effects contain final values and absolute expiry deadlines. Keep member clocks synchronized. Cluster mutation requests are limited to 256 KiB. The standalone payload budget and key count limit still apply. The cluster manages its own log and checkpoints. Do not pass --appendonly, --snapshot, --replica-of or --allow-replication in this mode.
+- A checkpoint is published after 256 committed entries. A lagging voter can install an image in bounded chunks, then resume normal replication. Reads and writes can pause during catch-up. The current implementation uses blocking peer calls with short timeouts and is intended for private, low-latency networks.
+
+## Recovery and operations
+
+Put each voter on independent storage. Monitor storage space, time synchronization, certificate expiry, leader changes, commit lag, client errors and latency. Use separate failure domains before evaluating host failure. For planned maintenance stop one voter at a time, retain its full directory and wait for catch-up before touching another.
+
+A corrupt voter or a reordered configuration should refuse startup. Preserve the files and request operator review. Do not edit term, vote or commit metadata. Do not copy one voter's identity into a second running instance. If two voters are unavailable, restore those original voters with intact state before resuming writes. Quorum replication does not replace backups. Take consistent offline backups of complete voter directories and keep configuration and credentials separately protected.
+
+## Validation
+
+Run from the checkout after building. The partition test requires a disposable VM and creates its interfaces only in a new network namespace.
+
+~~~sh
+/usr/bin/python3 tests/cluster.py
+/usr/bin/python3 tests/quorum_fault.py
+/usr/bin/python3 tests/quorum_recovery.py
+sudo unshare -n /usr/bin/python3 tests/partition.py
+~~~
+
+[Cluster transitions](quorum.blood) · [Peer protocol](quorum_rpc.blood) · [Durable state](quorum_log.blood) · [Checkpoints](quorum_snapshot.blood) · [Client routing](cluster_client.blood)

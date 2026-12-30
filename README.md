@@ -2,11 +2,17 @@
 
 A key-value server and command-line client written in Blood. Use it to exercise Redis-style string commands, local caching, expiry and counters with an existing RESP2 client.
 
-**Experimental 0.3.0 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+**Experimental 0.4.0 · Linux amd64 · Blood 0.0.25** · [Checks](https://github.com/Bloodstride-Labs/bloodkv/actions/workflows/verify.yml) · [Benchmarks](benchmarks/README.md) · [Trust boundary](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+
+## Synchronous replication and automatic failover
+
+Use [the three-voter guide](CLUSTER.md) for a TLS-only, fixed-membership cluster. A write needs durable confirmation from the leader and at least one other voter. An available majority can elect a replacement. If a voter loses contact with both peers, it cannot serve data reads or acknowledge writes. The cluster CLI discovers the leader and does not automatically resend a mutation after an uncertain result.
+
+Use separate private directories. Configure a shared voter key distinct from the client password, per-member TLS certificates, and identical membership on every node. The single-host demonstration is for testing. This mode adds quorum round trips and disk flushes. The standalone numbers below do not measure its performance.
 
 ## Unpipelined GET
 
-On a shared WSL2 host, median throughput over 24 rounds was **85,753 GET/s** against **82,572 GET/s** for Valkey 9.2.2 with 20 clients and no pipelining. Both used in-memory operation without TLS or replication. [Results, raw data and limits](benchmarks/README.md).
+For standalone 0.3.0 on a shared WSL2 host, median throughput over 24 rounds was **85,753 GET/s** against **82,572 GET/s** for Valkey 9.2.2 with 20 clients and no pipelining. Both used in-memory operation without TLS or replication. [Results, raw data and limits](benchmarks/README.md).
 
 ## Start a local server
 
@@ -14,7 +20,7 @@ Download the bloodkv-linux-amd64 artifact from a successful main run, extract it
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./bloodkv_0.3.0_amd64.deb
+sudo apt install ./bloodkv_0.4.0_amd64.deb
 mkdir -m 700 cache-demo
 cd cache-demo
 bloodkv serve --port 6380 --snapshot cache.bkv
@@ -91,7 +97,7 @@ Run `bloodkv-cli --password-file password AOFINFO` for the generation and byte c
 
 The tool preserves the source, validates the complete checksummed prefix and discards only an incomplete tail. It refuses complete records with a checksum mismatch. It cannot repair arbitrary corruption or prove that the source has not been modified.
 
-## TLS and replication
+## TLS and asynchronous replication
 
 Both the CLI and server use the system OpenSSL library with TLS 1.2 or later. The server uses one protocol per listener. A plaintext connection cannot be upgraded on a TLS listener. Use a trusted certificate chain and keep its PEM private key owner-only.
 
@@ -124,7 +130,7 @@ bloodkv-cli -p 6381 --tls-ca local.crt --tls-name localhost --password-file pass
 
 Reads are eventually consistent. Wait for the link to be up and the replica offset to catch up before expecting the new value. A new replica returns LOADING until the first validated synchronization. If a later connection fails, it continues serving its last applied state and reports a down link. PING indicates liveness only.
 
-The [replica receiver](replica.blood) pulls complete journal suffixes over authenticated TLS, retries after disconnect, and performs a full replacement on generation changes. Primary acknowledgement does not wait for a replica. There is no automatic promotion, synchronous quorum, conflict resolution or Redis PSYNC interoperability. Keep the replica log and its .source marker together. An existing independent journal cannot be used as a replica target. Use separate identities, directories and certificates for separate hosts.
+The [replica receiver](replica.blood) pulls complete journal suffixes over authenticated TLS, retries after disconnect, and performs a full replacement on generation changes. Primary acknowledgement does not wait for a replica. The --replica-of mode has no automatic promotion or synchronous quorum. For synchronous writes and automatic promotion use a new [three-voter cluster](CLUSTER.md). Neither mode implements Redis PSYNC. Keep the replica log and its .source marker together. An existing independent journal cannot be used as a replica target. Use separate identities, directories and certificates for separate hosts.
 
 For a private IPv4 network, --bind accepts a specific server address and --host selects a CLI destination. Outside the default 127.0.0.1 address, the server requires both a certificate and a password file. Use --tls-name and --upstream-name for the DNS identity on the certificate. Do not expose the service publicly. Read [SECURITY.md](SECURITY.md) before enabling remote traffic.
 
@@ -163,6 +169,8 @@ sh scripts/build.sh
 bash tests/load.sh
 sh scripts/package.sh
 ~~~
+
+The [cluster guide](CLUSTER.md#validation) lists the election, recovery, disk fault and network-partition tests.
 
 In a disposable Ubuntu VM, `sudo bash tests/storage.sh` mounts a temporary 2 MiB filesystem in a private mount namespace. It runs the cache as an unprivileged account, tests lost write permission and disk exhaustion, then verifies the previous snapshot after a forced stop.
 

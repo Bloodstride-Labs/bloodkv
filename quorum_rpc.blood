@@ -1,0 +1,153 @@
+namespace bloodkv
+
+priv fn decimal_field(v: Vec<u8>) -> u64 fails { Invalid } {
+    let n=std.text.parse_u64(text(v)) ?? 1000000000001u64
+    require(n<=1000000000000u64)?
+    n
+}
+
+priv fn decode_packet(args: Vec<Vec<u8>>,q: Quorum) -> Packet fails { Invalid } {
+    require(args.len()==11 && text(args[2])==q.disk.roster)?
+    let from=decimal_field(args[3])?
+    require(from>=1 && from<=3 && from!=q.disk.node)?
+    let op=text(args[4])
+    require(op=="pre" || op=="vote" || op=="append" || op=="install")?
+    Packet { from,op,term:decimal_field(args[5])?,prev:decimal_field(args[6])?,prior:decimal_field(args[7])?,
+        commit:decimal_field(args[8])?,extra:decimal_field(args[9])?,bytes:args[10].clone() }
+}
+
+priv fn peer_frame(mut db: Store,mut q: Quorum,args: Vec<Vec<u8>>,mut c: Peer) needs { System,std.sys.Clock,std.sys.Fs } fails { Invalid } {
+    // Peer authentication is separate from client AUTH. All peer requests
+    // also require the cluster's TLS-only listener and exact cluster ID.
+    c.quitting=true
+    if c.tls==0 || args.len()!=11 || args[1].len()!=q.key.len() || q.key.is_empty() ||
+        System.compare(args[1],q.key,q.key.len())!=0 {
+        c.outbox.push_str("-NOAUTH invalid peer\r\n")
+        return
+    }
+    let m=try { decode_packet(args,q)? } catch {
+        Invalid {} => { c.outbox.push_str("-ERR invalid cluster packet\r\n");return }
+    }
+    let reply=peer_request(mut db,mut q,m)?
+    let ok=if reply.ok { "1" } else { "0" }
+    request(mut c.outbox,[std.bytes.of_str("${reply.term}"),std.bytes.of_str(ok),std.bytes.of_str("${reply.hint}")])
+}
+
+priv fn rpc(q: Quorum,to: u64,m: Packet) -> Answer needs { System } fails { Invalid } {
+    let server=q.voters[to-1]
+    let stream=dial(server.port,ipv4(server.host)?,q.ctx,server.name,500)?
+    defer disconnect(stream)
+    let wire=std.bytes.Bytes.new()
+    request(mut wire,[std.bytes.of_str("BKV.RAFT"),q.key.clone(),std.bytes.of_str(q.disk.roster),
+        std.bytes.of_str("${m.from}"),std.bytes.of_str(m.op),std.bytes.of_str("${m.term}"),
+        std.bytes.of_str("${m.prev}"),std.bytes.of_str("${m.prior}"),std.bytes.of_str("${m.commit}"),
+        std.bytes.of_str("${m.extra}"),m.bytes.clone()])
+    send_all(stream,wire.view_of())?
+    let buf=Vec.filled<u8>(4096,0)
+    wire.clear()
+    while wire.len()<4096 {
+        let n=read_stream(stream,mut buf)
+        require(n>0)?
+        wire.push_bytes(buf[0..n.to_u64()])
+        let f=try { parse(wire.view_of(),0)? } catch { Partial {} => continue, _ => ? }
+        require(f.args.len()==3 && f.next==wire.len())?
+        return Answer { term:decimal_field(f.args[0])?,ok:text(f.args[1])=="1",hint:decimal_field(f.args[2])? }
+    }
+    fail Invalid {}
+}
+
+priv fn cluster_reply(mut db: Store,mut q: Quorum,args: Vec<Vec<u8>>,size: u64,mut out: std.bytes.Bytes) needs { System,std.sys.Clock,std.sys.Fs } fails { Invalid } {
+    let op=text(args[0]).upper()
+    if op=="PING" && args.len()==1 { out.push_str("+PONG\r\n");return }
+    if op=="CLIENT" || op=="COMMAND" || op=="SELECT" {
+        try { execute(mut db,args,now_ms(),mut out)? } catch { Invalid {} => out.push_str("-ERR invalid client command\r\n") }
+        return
+    }
+    if op=="INFO" && (args.len()==1 || (args.len()==2 && text(args[1]).lower()=="replication")) {
+        let role=if q.leader==q.disk.node { "master" } else { "slave" }
+        let state="# Replication\r\nrole:$role\r\ncluster_node:${q.disk.node}\r\nleader_id:${q.leader}\r\nraft_term:${q.disk.term}\r\ncommit_index:${q.disk.committed}\r\nlog_index:${q.disk.last}\r\nsnapshot_index:${q.disk.floor}\r\n"
+        if q.leader>0 {
+            let addr=q.voters[q.leader-1]
+            state.push("master_host:${addr.host}\r\nmaster_port:${addr.port}\r\n")
+        }
+        bulk(mut out,std.bytes.of_str(state))
+        return
+    }
+    if q.leader!=q.disk.node {
+        if q.leader>0 {
+            let peer=q.voters[q.leader-1]
+            out.push_str("-MOVED 0 ${peer.host}:${peer.port}\r\n")
+        } else { out.push_str("-CLUSTERDOWN election in progress\r\n") }
+        return
+    }
+    if op=="SAVE" || op=="REWRITEAOF" || op=="LASTSAVE" {
+        out.push_str("-ERR cluster manages its own checkpoints\r\n")
+        return
+    }
+    let writing=write_command(op)
+    if writing && size>262144 { out.push_str("-ERR cluster mutation exceeds 256 KiB\r\n");return }
+    if op=="DEL" {
+        for key in args { if key.len()>65536 { out.push_str("-ERR key too long\r\n");return } }
+    }
+    // Authorize reads and conditional no-op writes with a new quorum
+    // round. There is no local-time lease that a paused leader can reuse.
+    if !majority(mut q)? { out.push_str("-CLUSTERDOWN no voting majority\r\n");return }
+    if op=="BKV.LEADER" {
+        bulk(mut out,std.bytes.of_str("${q.disk.node}"))
+        return
+    }
+    let response=std.bytes.Bytes.new()
+    db.dirty=false
+    try { execute(mut db,args,now_ms(),mut response)? } catch {
+        Invalid {} => { out.push_str("-ERR invalid command arguments\r\n");return }
+    }
+    if writing && db.dirty {
+        let change=change_bytes(db,args)?
+        require(change.len()<=MAX_VALUE)?
+        let item=Entry { term:q.disk.term,effect:change.view_of().to_vec() }
+        append_vote_log(mut q,item)?
+        // This is a single-threaded state machine. Before another read or
+        // any success response, either commit the entry or restore the
+        // committed image. Lost responses have indeterminate outcomes.
+        if !majority(mut q)? {
+            restore_committed(mut db,mut q)?
+            out.push_str("-TRYAGAIN write outcome unknown, check before retrying\r\n")
+            return
+        }
+        q.disk.committed=q.disk.last
+        save_term(q.disk)?
+        q.applied=q.disk.committed
+        db.dirty=false
+        compact_quorum(db,mut q)?
+    }
+    out.push_bytes(response.view_of())
+}
+
+priv fn start_cluster(mut db: Store,config: Options,secret: Vec<u8>) -> u8 needs { System,std.sys.Clock,std.sys.Fs,std.sys.Stdio } fails { Invalid } {
+    require(!config.tls.cert.is_empty() && !config.tls.key.is_empty() && !secret.is_empty())?
+    let peers=password(config.peer_file)?
+    require(!peers.is_empty() && peers!=secret)?
+    let cfg=membership(config.cluster)?
+    let node=config.node
+    require(node>=1 && node<=3 && !config.peer_ca.is_empty())?
+    let _=System.mask(63)
+    let meta=try { std.sys.Fs.lstat("quorum")? } catch { _ => fail Invalid {} }
+    require(meta.kind is .Dir && (meta.mode&63)==0)?
+    let lock=System.open(z("quorum/lock"),0xa0042,384)
+    require(lock>=0)?
+    defer { let _=System.close(lock) }
+    require(System.lock(lock,6)==0)?
+    let state=read_state(cfg,node)?
+    let endpoint=cfg.voters[node-1]
+    let local=config.clone()
+    local.host=ipv4(endpoint.host)?
+    local.port=endpoint.port
+    let ctx=context(Transport { ca:config.peer_ca.clone() },false)?
+    defer System.free_ctx(ctx)
+    let j=Journal {file:""}
+    j.ready=false
+    j.quorum=Quorum { disk:state,voters:cfg.voters.clone(),key:peers,ctx }
+    restore_committed(mut db,mut j.quorum)?
+    delay_election(mut j.quorum)?
+    serve(mut db,local,secret,0,mut j)?
+}

@@ -96,7 +96,12 @@ priv fn consume(mut db: Store,mut c: Peer,secret: Vec<u8>,mut j: Journal,config:
                 break
             }
         }
+        let request_size=f.next-pos
         pos=f.next
+        if j.quorum.disk.node>0 && text(f.args[0])=="BKV.RAFT" {
+            peer_frame(mut db,mut j.quorum,f.args,mut c)?
+            break
+        }
         if f.args.len()==1 && text(f.args[0]).upper()=="QUIT" {
             c.outbox.push_str("+OK\r\n")
             c.quitting=true
@@ -109,6 +114,11 @@ priv fn consume(mut db: Store,mut c: Peer,secret: Vec<u8>,mut j: Journal,config:
         }
         if !c.authenticated {
             c.outbox.push_str("-NOAUTH authentication required\r\n")
+            continue
+        }
+        if j.quorum.disk.node>0 {
+            cluster_reply(mut db,mut j.quorum,f.args,request_size,mut c.outbox)?
+            if c.outbox.len()>MAX_REPLY { c.quitting=true;break }
             continue
         }
         let now=now_ms()
@@ -208,9 +218,11 @@ priv fn serve(mut db: Store,config: Options,secret: Vec<u8>,interval: u64,mut j:
         let total=count+1
         if upstream>=0 { events[total*2]=upstream;events[total*2+1]=1;total+=1 }
         if stop>=0 { events[total*2]=stop;events[total*2+1]=1;total+=1 }
-        let ready=System.poll(mut events,total,1000)
+        let cluster=j.quorum.disk.node>0
+        let ready=System.poll(mut events,total,if cluster { 40 } else { 1000 })
         require(ready>=0)?
         let tick=std.sys.Clock.now()
+        if cluster { tick_quorum(mut db,mut j.quorum,tick)? }
         if upstream>=0 && events[3+2*count]>>16!=0 {
             apply_replication(upstream,mut db,mut j,now_ms())?
         }

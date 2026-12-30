@@ -14,8 +14,14 @@ Only enable snapshots inside a dedicated, mode-0700 directory. The snapshot, loc
 
 If the process or machine fails, changes after the last successful snapshot can be lost. Do not rely on this cache as the only copy of important data. Append-only mode syncs each applied mutation before a successful reply. A disconnected caller can have an ambiguous outcome. Protect the journal, lock, temporary files, source marker and backups as sensitive plaintext. Log records can contain overwritten and deleted values. Checksums detect accidental corruption but do not authenticate files.
 
-## Replication
+## Asynchronous replication
 
 The primary must opt in to exporting its journal. Any authenticated user on that listener can access the journal, including historical values. Restrict access to trusted peers and clients. A replica uses the same password as its upstream. This is asynchronous, single-primary replication. Writes may be absent on the replica after a failure. Clients can receive stale reads during outages. This implementation has no automated failover or split-brain prevention. Do not reuse a replica file with a different upstream. Keep independent backups.
+
+## Three-voter mode
+
+Cluster mode requires TLS, a shared peer key and a separate client password. Membership is fixed. Use the same membership file with unique host and port pairs and a different node ID for each voter. The internal protocol checks TLS server identity, the membership and the peer secret. Compromise of a voter or peer credential can compromise the entire cluster. Clients must not have the peer key. Use isolated private networks, firewall rules and separate hosts. This is a crash-fault model and does not protect against malicious voters.
+
+An isolated voter cannot serve confirmed data operations. Process status and INFO remain diagnostic only. An uncertain write may be present after failover. Read [the recovery limitations](CLUSTER.md#recovery-and-operations) before operating a cluster. No external review or formal verification has been completed.
 
 Report suspected vulnerabilities privately to the [maintainer](https://github.com/harshitgupta31415) with the affected commit and a minimal synthetic example.

@@ -93,6 +93,10 @@ priv fn client(config: Options,args: Vec<str>,offset: u64,secret: Vec<u8>) -> u8
 }
 
 struct Options {
+    cluster: str = ""
+    node: u64 = 0
+    peer_file: str = ""
+    peer_ca: str = ""
     host: u32 = LOCAL
     port: u64 = 6380
     aof: str = ""
@@ -101,6 +105,11 @@ struct Options {
 }
 
 priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, System } fails { Invalid } {
+    if !args.is_empty() && args[0]=="init-cluster" {
+        require(args.len()==3)?
+        initialize(args[1],std.text.parse_u64(args[2]) ?? 0)?
+        return 0
+    }
     if !args.is_empty() && args[0]=="recover-aof" {
         require(args.len()==3)?
         recover_aof(args[1],args[2],now_ms())?
@@ -121,6 +130,9 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
             std.sys.Stdio.eprintln("  [--allow-replication | --replica-of IPV4:PORT --upstream-ca PEM [--upstream-name DNS]]")
             std.sys.Stdio.eprintln("bloodkv-cli [--host IPV4] [-p 6380] [--tls-ca PEM --tls-name DNS] [--password-file FILE] COMMAND [ARG ...]")
             std.sys.Stdio.eprintln("bloodkv recover-aof INPUT NEWFILE")
+            std.sys.Stdio.eprintln("bloodkv init-cluster FILE NODE")
+            std.sys.Stdio.eprintln("bloodkv serve --cluster FILE --node N --peer-key-file FILE --peer-ca CA --tls-cert PEM --tls-key PEM --password-file FILE")
+            std.sys.Stdio.eprintln("bloodkv-cli --cluster FILE --tls-ca CA --password-file FILE COMMAND [ARG ...]")
             return 0
         }
         if args[at]=="--allow-replication" && server {
@@ -129,7 +141,17 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
             continue
         }
         require(at+1<args.len())?
-        if args[at]=="--port" || args[at]=="-p" {
+        if args[at]=="--cluster" {
+            require(!args[at+1].is_empty())?
+            config.cluster=args[at+1].clone()
+        } else if args[at]=="--node" && server {
+            config.node=std.text.parse_u64(args[at+1]) ?? 0
+            require(config.node>=1 && config.node<=3)?
+        } else if args[at]=="--peer-ca" && server {
+            config.peer_ca=args[at+1].clone()
+        } else if args[at]=="--peer-key-file" && server {
+            config.peer_file=args[at+1].clone()
+        } else if args[at]=="--port" || args[at]=="-p" {
             config.port=std.text.parse_u64(args[at+1]) ?? 0
             require(config.port>0 && config.port<=65535)?
         } else if (args[at]=="--bind" && server) || (args[at]=="--host" && !server) {
@@ -200,8 +222,20 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
         }
     }
     let secret=password(secret_path)?
+    if !config.cluster.is_empty() {
+        require(file.is_empty() && !follower && !config.replication.export_log && config.host==LOCAL && config.port==6380 && !secret.is_empty())?
+        if !server { return cluster_client(config,args,at,secret)? }
+        require(at==args.len())?
+        let home=empty("")
+        return start_cluster(mut home,config,secret)?
+    }
+    require(config.node==0 && config.peer_file.is_empty() && config.peer_ca.is_empty())?
+    if server && (std.sys.Fs.exists("quorum/state") ?? false) {
+        std.sys.Stdio.eprintln("This data directory belongs to a cluster. Specify --cluster and --node.")
+        return 2
+    }
     if !server {
-        if args.len()==1 && args[0]=="version" { std.sys.Stdio.eprintln("bloodkv 0.3.0");return 0 }
+        if args.len()==1 && args[0]=="version" { std.sys.Stdio.eprintln("bloodkv 0.4.0");return 0 }
         return client(config,args,at,secret)?
     }
     require(at==args.len())?

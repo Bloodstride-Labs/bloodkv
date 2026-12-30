@@ -5,16 +5,7 @@ namespace bloodkv
 priv fn save(db: Store) -> bool needs { std.sys.Fs, System } {
     if db.file.is_empty() { return false }
     let pending="${db.file}.pending"
-    let out=std.bytes.Bytes.new()
-    out.push_str("BKV2\n")
-    for key in db.data.keys() {
-        let item=get_value(db,key)
-        let expiry=std.bytes.of_str("${item.expires}")
-        request(mut out,[key.clone(),payload(item),expiry])
-    }
-    out.push_str("END\n")
-    let checksum=System.crc(0,out.view_of(),out.len().to_u32())
-    out.push_u32_le(checksum.to_u32())
+    let out=snapshot_bytes(db)
     try {
         std.sys.Fs.write_durable(pending,out.view_of(),.Stable)?
         std.sys.Fs.rename(pending,db.file)?
@@ -55,4 +46,18 @@ test "a corrupt snapshot is rejected" {
     let db=empty("")
     let ok=provide { System } { try { restore(mut db,b"BKV1\nbadEND\n",0)?;true } catch { Invalid {} => false, Partial {} => false } }
     assert !ok
+}
+
+priv fn snapshot_bytes(db: Store) -> std.bytes.Bytes needs { System } {
+    let out=std.bytes.Bytes.new()
+    out.push_str("BKV2\n")
+    for key in db.data.keys() {
+        let item=get_value(db,key)
+        let expiry=std.bytes.of_str("${item.expires}")
+        request(mut out,[key.clone(),payload(item),expiry])
+    }
+    out.push_str("END\n")
+    let checksum=System.crc(0,out.view_of(),out.len().to_u32())
+    out.push_u32_le(checksum.to_u32())
+    out
 }
