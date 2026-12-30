@@ -6,6 +6,6 @@ Use a private password file with 16 to 256 bytes and no group or other permissio
 
 Only enable snapshots inside a dedicated, mode-0700 directory. The snapshot, lock and pending files must belong to the same trusted user. Do not use symlinks, network filesystems or a shared directory. Snapshots are plaintext. The loader checks record framing and sizes, and verifies CRC32 for version 2 snapshots. This detects accidental corruption. It cannot authenticate a snapshot. Legacy version 1 files lack a checksum.
 
-If the process or machine fails, changes after the last successful SAVE can be lost. Do not rely on this cache as the only copy of important data. The implementation has no replication, failover, point-in-time recovery, or append-only log.
+If the process or machine fails, changes after the last successful snapshot can be lost. Do not rely on this cache as the only copy of important data. The implementation has no per-write durability, replication, failover, point-in-time recovery, or append-only log.
 
 Report suspected vulnerabilities privately to the [maintainer](https://github.com/harshitgupta31415) with the affected commit and a minimal synthetic example.

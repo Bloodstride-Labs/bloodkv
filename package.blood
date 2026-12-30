@@ -1,7 +1,7 @@
 Package {
     name: "bloodkv"
-    version: "0.2.0"
+    version: "0.2.1"
     toolchain: "0.0.25"
     entry: "bloodkv.main"
-    ffi: Ffi { linux: Link { libs: ["z","crypto"] }, symbols: ["crc32", "CRYPTO_memcmp", "socket", "bind", "listen", "connect", "accept4", "setsockopt", "read", "write", "close", "poll", "flock", "open", "umask", "fsync"] }
+    ffi: Ffi { linux: Link { libs: ["z","crypto"] }, symbols: ["sigemptyset", "sigaddset", "sigprocmask", "signalfd", "crc32", "CRYPTO_memcmp", "socket", "bind", "listen", "connect", "accept4", "setsockopt", "read", "write", "close", "poll", "flock", "open", "umask", "fsync"] }
 }

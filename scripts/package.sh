@@ -12,7 +12,7 @@ install -m 644 LICENSE "$docs/copyright"
 install -m 644 README.md SECURITY.md "$docs/"
 cat > "$root/DEBIAN/control" <<EOF
 Package: bloodkv
-Version: 0.2.0
+Version: 0.2.1
 Architecture: amd64
 Maintainer: harshitgupta31415 <harshitgupta31415@users.noreply.github.com>
 Section: database
@@ -23,7 +23,7 @@ Description: Local RESP2 key-value server and CLI in Blood
  An experimental cache for trusted development environments.
  Installation never starts a network listener.
 EOF
-package=bloodkv_0.2.0_amd64.deb
+package=bloodkv_0.2.1_amd64.deb
 dpkg-deb --root-owner-group --build "$root" "out/$package"
 dpkg-deb -x "out/$package" "$root/check"
 cmp out/bloodkv "$root/check/usr/bin/bloodkv-cli"

@@ -1,6 +1,10 @@
 namespace bloodkv
 
 extern service System {
+    fn empty_set(@ptr mut mask: [u64]) -> i32 = "sigemptyset"
+    fn add_signal(@ptr mut mask: [u64], sig: i32) -> i32 = "sigaddset"
+    fn block(op: i32, @ptr mask: [u64], prior: u64) -> i32 = "sigprocmask"
+    fn signal_fd(fd: i32, @ptr mask: [u64], flags: i32) -> i32 = "signalfd"
     fn crc(seed: u64, @ptr input: [u8], n: u32) -> u64 = "crc32"
     fn compare(@ptr a: [u8], @ptr b: [u8], n: u64) -> i32 = "CRYPTO_memcmp"
     fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
@@ -22,7 +26,7 @@ extern service System {
 // Queued bytes across clients are separate from the key payload limit.
 // Buffers larger than 64 KiB are released after drain.
 pub const QUEUE_LIMIT: u64 = 16777216
-struct Peer { inbox: std.bytes.Bytes, outbox: std.bytes.Bytes, quitting: bool, authenticated: bool, last: u64 }
+struct Peer { fd: i32, inbox: std.bytes.Bytes, outbox: std.bytes.Bytes, quitting: bool, authenticated: bool, last: u64 }
 
 priv fn z(s: str) -> Vec<u8> { let v=std.bytes.of_str(s);v.push(0);v }
 priv fn address(port: u64) -> Vec<u8> {
@@ -72,46 +76,65 @@ priv fn consume(mut db: Store,mut c: Peer,secret: Vec<u8>) needs { std.sys.Fs, s
     if c.inbox.len()>=MAX_FRAME { c.quitting=true }
 }
 
-priv fn serve(mut db: Store,port: u64,secret: Vec<u8>) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, System } fails { Invalid } {
+priv fn serve(mut db: Store,port: u64,secret: Vec<u8>,interval: u64) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, System } fails { Invalid } {
+    db.dirty=false
+    let stop=if interval>0 { shutdown_fd()? } else { -1i32 }
+    defer { if stop>=0 { let _=System.close(stop) } }
+    let period=interval*1000000000
+    let scheduled=std.sys.Clock.now()+period
     let listener=System.socket(2,0x80801,0)
     require(listener>=0)?
     defer { let _=System.close(listener) }
     require(System.option(listener,1,2,[1],4)==0 && System.bind(listener,address(port),16)==0 && System.listen(listener,64)==0)?
     std.sys.Stdio.eprintln("BloodKV listening on 127.0.0.1:$port")
-    let clients: Map<i32,Peer> = Map.new()
+    let clients=Vec.new<Peer>()
+    let events=Vec.with_capacity<i32>(132)
     let buf=Vec.filled<u8>(16384,0)
     let pending=0u64
     loop {
         // Linux pollfd packs one fd and two 16-bit events fields.
-        let events: Vec<i32> = [listener,1]
-        let keys=clients.keys()
-        for fd in keys {
-            events.push(fd)
-            let busy=if clients.index_of_opt(fd) is .Some(idx) { clients.values_view()[idx].outbox.len()>0 } else { false }
-            events.push(if busy { 4 } else { 1 })
+        events.clear()
+        events.push(listener)
+        events.push(1)
+        let count=clients.len()
+        for i in 0..count {
+            events.push(clients[i].fd)
+            events.push(if clients[i].outbox.len()>0 { 4 } else { 1 })
         }
-        let ready=System.poll(mut events,keys.len()+1,1000)
+        if stop>=0 { events.push(stop);events.push(1) }
+        let total=events.len()/2
+        let ready=System.poll(mut events,total,1000)
         require(ready>=0)?
         let tick=std.sys.Clock.now()
+        if stop>=0 {
+            let leaving=events[events.len()-1]>>16!=0
+            if leaving || tick>=scheduled {
+                if db.dirty && !checkpoint(mut db,now_ms()) {
+                    std.sys.Stdio.eprintln("bloodkv: snapshot failed, check directory permissions and free space")
+                    if leaving { return 1 }
+                }
+                if leaving { return 0 }
+                scheduled=std.sys.Clock.now()+period
+            }
+        }
         if events[1]>>16!=0 {
             let fd=System.accept(listener,0,0,0x80800)
             if fd>=0 {
                 if clients.len()>=64 { let _=System.close(fd) }
                 else {
                     let _=System.option(fd,6,1,[1],4)
-                    clients.insert(fd,Peer { inbox:std.bytes.Bytes.new(),outbox:std.bytes.Bytes.new(),quitting:false,authenticated:secret.is_empty(),last:tick })
+                    clients.push(Peer { fd,inbox:std.bytes.Bytes.new(),outbox:std.bytes.Bytes.new(),quitting:false,authenticated:secret.is_empty(),last:tick })
                 }
             }
         }
-        for i in 0..keys.len() {
-            let fd=keys[i]
+        // Iterate backwards. If a peer leaves, swap_remove moves only
+        // an already visited peer or the new arrival into the vacated slot.
+        for offset in 0..count {
+            let i=count-1-offset
+            let fd=clients[i].fd
             let flags=events[3+2*i]>>16
-            if flags==0 {
-                if clients.index_of_opt(fd) is .Some(idx) {
-                    if tick-clients.values_view()[idx].last<300000000000 { continue }
-                }
-            }
-            let .Some(c)=clients.remove(fd) else { continue }
+            if flags==0 && tick-clients[i].last<300000000000 { continue }
+            let c=try { clients.swap_remove(i)? } catch { _ => fail Invalid {} }
             pending-=c.inbox.len()+c.outbox.len()
             let keep=tick-c.last<300000000000 && (flags&40)==0
             if keep && (flags&1)!=0 {
@@ -135,7 +158,7 @@ priv fn serve(mut db: Store,port: u64,secret: Vec<u8>) -> u8 needs { std.sys.Std
                 let _=System.close(fd)
             } else {
                 pending+=retained
-                clients.insert(fd,move c)
+                clients.push(move c)
             }
         }
     }

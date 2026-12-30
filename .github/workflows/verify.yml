@@ -28,6 +28,9 @@ jobs:
         run: |
           timeout 120 /usr/bin/python3 tests/recovery.py
           timeout 120 /usr/bin/python3 tests/pressure.py
+          timeout 90 /usr/bin/python3 tests/checkpoints.py
+      - name: Check disk exhaustion and permission loss on private tmpfs
+        run: sudo timeout -k 5 60 bash tests/storage.sh
       - name: Load test and verify the final counter
         run: timeout 90 bash tests/load.sh
       - name: Check the Ubuntu package

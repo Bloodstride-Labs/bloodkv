@@ -39,6 +39,7 @@ priv fn batch(mut db: Store, args: Vec<Vec<u8>>, now: i64, conditional: bool, mu
     }
     // The event loop is single-threaded. No client can observe the
     // replacement between validation and publication.
+    db.dirty=true
     for key in keys { drop_key(mut db,key) }
     for key in keys {
         let pos=final.get(key) ?? 0
