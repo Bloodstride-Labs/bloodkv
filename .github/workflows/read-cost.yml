@@ -1,0 +1,33 @@
+name: Cluster read comparison
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/read-cost.yml'
+      - 'benchmarks/ubuntu.sh'
+permissions:
+  contents: read
+jobs:
+  measure:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare compiler and driver
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang lld openssl libssl-dev zlib1g-dev iproute2 redis-tools python3-redis
+          sh scripts/compiler.sh "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Run both layouts without a speed threshold
+        run: bash benchmarks/ubuntu.sh "$RUNNER_TEMP/read-samples"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cluster-read-samples
+          path: ${{ runner.temp }}/read-samples/*.json
+          if-no-files-found: error
+          retention-days: 14

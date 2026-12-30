@@ -40,6 +40,8 @@ priv fn peer_frame(mut db: Store,mut q: Quorum,args: Vec<Vec<u8>>,mut c: Peer) n
 
 priv fn close_link(mut q: Quorum, to: u64) needs { System } {
     if q.links[to].fd>=0 {
+        close_observation(q.observations[to])
+        q.observations[to]=Observation {}
         disconnect(q.links[to])
         q.links[to]=Stream { fd:-1,tls:0 }
     }
@@ -57,9 +59,8 @@ priv fn encode_packet(q: Quorum,m: Packet) -> std.bytes.Bytes {
 priv fn transmit(mut q: Quorum,to: u64,m: Packet) needs { System } fails { Invalid } {
     if q.links[to].fd<0 {
         let server=q.voters[to-1]
-        let stream=dial(server.port,ipv4(server.host)?,q.ctx,server.name,500)?
-        q.links[to]=stream
-        require(System.option(stream.fd,6,1,[1],4)==0)?
+        q.links[to]=peer_dial(server,q.ctx,q.local)?
+        if q.local { q.observations[to]=observe_process(q.links[to].fd) }
     }
     let wire=encode_packet(q,m)
     send_all(q.links[to],wire.view_of())?
@@ -98,7 +99,7 @@ priv fn cluster_reply(mut db: Store,mut q: Quorum,args: Vec<Vec<u8>>,size: u64,m
     }
     if op=="INFO" && (args.len()==1 || (args.len()==2 && text(args[1]).lower()=="replication")) {
         let role=if q.leader==q.disk.node { "master" } else { "slave" }
-        let state="# Replication\r\nrole:$role\r\ncluster_node:${q.disk.node}\r\nleader_id:${q.leader}\r\nraft_term:${q.disk.term}\r\ncommit_index:${q.disk.committed}\r\nlog_index:${q.disk.last}\r\nsnapshot_index:${q.disk.floor}\r\n"
+        let state="# Replication\r\nrole:$role\r\ncluster_node:${q.disk.node}\r\nleader_id:${q.leader}\r\nraft_term:${q.disk.term}\r\nlocal_read_checks:${q.local_checks}\r\ncommit_index:${q.disk.committed}\r\nlog_index:${q.disk.last}\r\nsnapshot_index:${q.disk.floor}\r\n"
         if q.leader>0 {
             let addr=q.voters[q.leader-1]
             state.push("master_host:${addr.host}\r\nmaster_port:${addr.port}\r\n")
@@ -171,6 +172,12 @@ priv fn start_cluster(mut db: Store,config: Options,secret: Vec<u8>) -> u8 needs
     // PR_SET_TIMERSLACK affects this server thread only. If unavailable,
     // use the blocking mode instead of assuming any timer precision.
     j.quorum.adaptive= !config.fixed_spin && System.prctl(29,1,0,0,0)==0
+    j.quorum.local=for peer in cfg.voters {
+        if peer.host!="127.0.0.1" { break false }
+    } else { true }
+    j.quorum.owner_fd=lock
+    j.quorum.local=j.quorum.local && !config.tcp_only && local_storage(lock)
+    j.quorum.observations=Vec.filled<Observation>(4,Observation {})
     j.quorum.links=Vec.filled<Stream>(4,Stream { fd:-1,tls:0 })
     defer { for i in 1..4u64 { close_link(mut j.quorum,i) } }
     open_quorum(mut j.quorum,cfg,node)?

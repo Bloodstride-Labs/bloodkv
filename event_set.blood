@@ -1,0 +1,30 @@
+namespace bloodkv
+
+// Linux x86-64 uses a packed epoll_event of three 32-bit words. Store
+// the fd rather than a movable client index. The last close unregisters
+// each inbound descriptor. Readiness remains level-triggered.
+priv fn open_events(main_fd: i32, auxiliary: i32) -> i32 needs { System } {
+    let queue=System.notify_set(0x80000)
+    if queue<0 { return -1 }
+    if System.notify_change(queue,1,main_fd,[1,main_fd,0])!=0 ||
+        (auxiliary>=0 && System.notify_change(queue,1,auxiliary,[1,auxiliary,0])!=0) {
+        let _=System.close(queue)
+        return -1
+    }
+    queue
+}
+
+priv fn wait_events(queue: i32, mut batch: [i32], mut events: [i32], total: u64) -> i32 needs { System } {
+    let n=System.notify_wait(queue,mut batch,total.to_i32(),40)
+    if n<=0 { return n }
+    for i in 0..n.to_u64() {
+        let fd=batch[3*i+1]
+        for j in 0..total {
+            if events[j*2]==fd {
+                events[j*2+1]|=(batch[3*i]&63)<<16
+                break
+            }
+        }
+    }
+    n
+}

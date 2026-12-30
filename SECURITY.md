@@ -26,6 +26,10 @@ An isolated voter cannot serve confirmed data operations. Process status and INF
 
 Report suspected vulnerabilities privately to the [maintainer](https://github.com/harshitgupta31415) with the affected commit and a minimal synthetic example.
 
+## Local peer visibility
+
+For all-loopback membership, 0.8.0 can use same-UID Unix sockets with TLS and verify live follower state through a local kernel record lock. A process must be able to read the peer's Linux process state and open its quorum lock read-only. Do not loosen process or filesystem protections to enable the optimization. Keep membership, credentials and voter directories under a single trusted administration. Do not rely on TCP filtering to partition voters sharing a network namespace with a local peer path. Use --peer-tcp on every voter to require TCP. [Eligibility, revocation and limitations](CLUSTER.md#read-confirmation-in-080) describe the protocol.
+
 ## Voter upgrade safety
 
 Do not mix 0.4.0 and 0.5.0 voter binaries. Follow the [offline migration steps](CLUSTER.md#upgrade-from-040). Corrupt or incomplete voter logs must fail closed. Never apply the standalone recover-aof command to quorum state. Connection reuse keeps authentication and roster validation on every peer frame. Each reply is consumed before sending another message to the same peer.

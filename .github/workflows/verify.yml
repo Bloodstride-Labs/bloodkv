@@ -41,6 +41,7 @@ jobs:
         run: |
           timeout 150 /usr/bin/python3 tests/cluster.py
           timeout 110 /usr/bin/python3 tests/discovery.py
+          TMPDIR=/dev/shm timeout 150 /usr/bin/python3 tests/peer_transport.py
           timeout 240 /usr/bin/python3 tests/read_index.py
           timeout 150 /usr/bin/python3 tests/read_history.py
           timeout 120 /usr/bin/python3 tests/quorum_fault.py

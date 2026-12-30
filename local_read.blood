@@ -1,0 +1,85 @@
+namespace bloodkv
+
+// The leader holds only handles, not a reusable positive vote. Each GET
+// reads the follower's current process-owned record lock after admission.
+// Linux x86-64 struct flock: type/whence/padding, start, length, PID/padding.
+@derive(Copy)
+struct Observation {
+    pid: u32 = 0
+    file: i32 = -1
+    status: i32 = -1
+    term: u64 = 0
+    index: u64 = 0
+}
+
+priv fn local_storage(fd: i32) -> bool needs { System } {
+    let info=Vec.filled<u64>(32,0)
+    if System.filesystem(fd,mut info)!=0 { return false }
+    let kind=info[0]
+    // Only Linux local filesystems with independent flock and POSIX locks.
+    kind==0xef53 || kind==0x58465342 || kind==0x9123683e || kind==0x01021994
+}
+
+priv fn close_observation(o: Observation) needs { System } {
+    if o.file>=0 { let _=System.close(o.file) }
+    if o.status>=0 { let _=System.close(o.status) }
+}
+
+priv fn observe_process(socket: i32) -> Observation needs { System } {
+    let peer=Vec.filled<u32>(3,0)
+    let size=Vec.filled<u32>(1,12)
+    if System.get_option(socket,1,17,mut peer,mut size)!=0 || size[0]!=12 ||
+        peer[0]==0 || peer[1]!=System.user() || peer[0]==System.pid().to_u32() { return Observation {} }
+    let pid=peer[0]
+    let status=System.open(z("/proc/$pid/stat"),0xa0000,0)
+    if status<0 { return Observation {} }
+    let file=System.open(z("/proc/$pid/cwd/quorum/lock"),0xa0800,0)
+    if file<0 || !local_storage(file) {
+        close_observation(Observation { file,status })
+        return Observation {}
+    }
+    Observation { pid,file,status }
+}
+
+// No process sharing or portability assumptions outside the local Linux
+// path. Never pack a term/index outside the wire protocol's bounds.
+priv fn publish_read_state(mut q: Quorum) needs { System } fails { Invalid } {
+    if q.advertised || q.leader==0 || q.leader==q.disk.node || !current_probe(q) || q.receiving!=0 ||
+        q.flushing || q.disk.last==0 || q.disk.term==0 || q.disk.term>1000000000000 ||
+        q.disk.last>1000000000000 || term_at(q,q.disk.last)?!=q.disk.term { return }
+    let range: Vec<u64>=[1,q.disk.term*4+q.leader,q.disk.last*4+q.disk.node,0]
+    // F_SETLK, F_WRLCK. Failure only disables the optimization.
+    q.advertised=System.record_lock(q.owner_fd,6,mut range)==0
+}
+
+priv fn withdraw_read_state(mut q: Quorum) needs { System } fails { Invalid } {
+    let range: Vec<u64>=[2,0,0,0]
+    require(System.record_lock(q.owner_fd,6,mut range)==0)?
+    q.advertised=false
+}
+
+priv fn responsive(fd: i32) -> bool needs { System } {
+    let buf=[0u8;48]
+    let read=System.pread(fd,mut buf,48,0)
+    if read<8 { return false }
+    let n=read.to_u64()-3
+    while n>0 {
+        if buf[n]==41 && buf[n+1]==32 { return buf[n+2]==83 || buf[n+2]==82 }
+        n-=1
+    }
+    false
+}
+
+priv fn local_confirmation(q: Quorum,to: u64) -> bool needs { System } {
+    let watch=q.observations[to]
+    if watch.file<0 || watch.index==0 || watch.term!=q.disk.term ||
+        watch.index!=q.disk.last || !responsive(watch.status) { return false }
+    // F_GETLK is the linearization point. A different role, leader, term,
+    // index, owner, no lock or a failed query always requires the TLS RPC.
+    let live=[q.links[to].fd,1i32]
+    if System.poll(mut live,1,0)!=0 { return false }
+    let range=[0u64,0u64,0u64,0u64]
+    System.record_lock(watch.file,5,mut range)==0 && range[0]==1 &&
+        range[1]==q.disk.term*4+q.disk.node && range[2]==q.disk.last*4+to &&
+        range[3]==watch.pid.to_u64()
+}

@@ -21,6 +21,12 @@ struct Durable {
 struct Quorum {
     spin_ns: u64 = 0
     adaptive: bool = false
+    local: bool = false
+    owner_fd: i32 = -1
+    advertised: bool = false
+    confirmed_here: bool = false
+    local_checks: u64 = 0
+    observations: Vec<Observation> = []
     previous_read: u64 = 0
     hot: bool = false
     probe: Probe = Probe {}

@@ -31,6 +31,31 @@ priv fn get_key(buf: [u8], at: u64) -> KeyRange {
     KeyRange { begin,end }
 }
 
+// The socket is nonblocking. The store may change before the next
+// readiness event, so preserve the entire original buffer on a TLS retry.
+priv fn submit_read(mut c: Peer,stream: Stream,wire: [u8]) -> bool needs { System } {
+    let n=write_stream(stream,wire)
+    if n<=0 {
+        c.want=want(c.tls,n)
+        if c.want==0 { return false }
+        c.outbox.push_bytes(wire)
+    } else if n.to_u64()<wire.len() {
+        c.outbox.push_bytes(wire[n.to_u64()..wire.len()])
+        c.want=4
+    }
+    true
+}
+
+priv fn confirmed_get(db: Store,buf: [u8],slice: KeyRange,mut c: Peer,stream: Stream) -> bool needs { System,std.sys.Clock } {
+    if db.data.index_of_slice_opt(buf[slice.begin..slice.end]) is .Some(i) {
+        let entry=db.data.values_view()[i]
+        if entry.expires==0 || entry.expires>now_ms() {
+            return submit_read(mut c,stream,entry.wire.view_of())
+        }
+    }
+    submit_read(mut c,stream,b"$-1\r\n")
+}
+
 priv fn get_value_frame(db: Store,buf: [u8],slice: KeyRange,mut out: std.bytes.Bytes, direct: i32) -> u64 needs { std.sys.Clock, System } {
     let begin=slice.begin
     let end=slice.end

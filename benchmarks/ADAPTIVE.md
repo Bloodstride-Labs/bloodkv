@@ -1,5 +1,7 @@
 # Single-client GET in BloodKV 0.7.0
 
+Historical results from commit 09cabfa. See the [0.8.0 read comparison](LOCAL.md) for the current server path.
+
 A complete GET on the leader still requires a fresh TLS response from a second voter. The new default changes how the event loop waits. Redis and Valkey use local primary reads. All three engines run as single-shard clusters with two additional nodes. See [cluster setup and durable acknowledgements](DURABLE.md).
 
 The new default had lower pooled median latency and higher median throughput than Redis and Valkey in both runs. It used about 19–20% less server CPU per GET than the earlier fixed 400 µs mode. That mode was still faster at the median. Blocking mode and both reference engines used less CPU. BloodKV p95 trailed both reference servers in the interleaved run and led both in the fresh-cluster run. Redis had a lower p99 in both runs.
