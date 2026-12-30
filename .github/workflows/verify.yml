@@ -38,6 +38,7 @@ jobs:
       - name: Verify three-voter elections, fencing, committed recovery and snapshot catch-up
         run: |
           timeout 150 /usr/bin/python3 tests/cluster.py
+          timeout 110 /usr/bin/python3 tests/discovery.py
           timeout 120 /usr/bin/python3 tests/quorum_fault.py
           timeout 150 /usr/bin/python3 tests/voter_wal.py
           timeout 240 /usr/bin/python3 tests/quorum_recovery.py

@@ -74,7 +74,7 @@ Stop the process reported as master. Keep the other two running. After the elect
 
 ## Client and failure behavior
 
-- The client probes for a current leader using verified TLS. It can retry discovery. It sends the requested command once. It never replays a mutation after a lost response.
+- The client probes for a current leader using verified TLS. Discovery probes retry for up to 12 seconds on a monotonic clock. An in-flight TLS or socket timeout can add to that interval. It sends the requested command once. It never replays a mutation after a lost response.
 - A direct connection to a follower returns MOVED for data access if the leader is known. An election or loss of quorum can return CLUSTERDOWN. An ambiguous post-append failure returns TRYAGAIN or a disconnect. Reconcile application state before retrying a non-idempotent write such as INCR.
 - Direct INFO replication returns local role, leader ID, term, committed index, last log index and snapshot index. A role observation may be stale. PING is a liveness check. Neither assertion guarantees an active voting majority.
 - Cluster reads ask a fresh majority for confirmation. Leaders do not rely on an unexpired local-clock lease. Uncommitted changes are discarded from the serving state on acknowledgement failure. A later legitimate leader may still commit the entry, so an unknown result is not a rollback guarantee.
@@ -87,6 +87,10 @@ Stop the process reported as master. Keep the other two running. After the elect
 Put each voter on independent storage. Monitor storage space, time synchronization, certificate expiry, leader changes, commit lag, client errors and latency. Use separate failure domains before evaluating host failure. For planned maintenance stop one voter at a time, retain its full directory and wait for catch-up before touching another.
 
 A corrupt voter, a truncated log or a reordered configuration should refuse startup. Preserve the files and request operator review. Do not edit term, vote or commit metadata. Do not copy one voter's identity into a second running instance. If two voters are unavailable, restore those original voters with intact state before resuming writes. Quorum replication does not replace backups. Take consistent offline backups of complete voter directories and keep configuration and credentials separately protected.
+
+## Client discovery in 0.5.1
+
+Version 0.5.1 keeps the 0.5.0 voter format and server protocol. It extends the CLI discovery window to cover more than one election interval. Use the same upgrade instructions for a 0.4.0 cluster. The published durable timings cover direct requests to a leader running 0.5.0.
 
 ## Validation
 

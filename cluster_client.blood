@@ -19,13 +19,17 @@ priv fn find_leader(endpoint: Member, node: u64, ctx: u64, secret: Vec<u8>) -> b
 
 // Discovery may retry. A client command is sent at most once, including
 // when its reply was lost. Applications reconcile ambiguous writes.
-priv fn cluster_client(config: Options,args: Vec<str>,offset: u64,secret: Vec<u8>) -> u8 needs { System,std.sys.Fs } fails { Invalid } {
+priv fn cluster_client(config: Options,args: Vec<str>,offset: u64,secret: Vec<u8>) -> u8 needs { System,std.sys.Fs,std.sys.Clock,std.sys.Stdio } fails { Invalid } {
     require(!config.tls.ca.is_empty() && offset<args.len())?
     let cfg=membership(config.cluster)?
     let ctx=context(config.tls,false)?
     defer System.free_ctx(ctx)
-    for _round in 0..12u64 {
+    // Allow multiple full randomized election intervals. A fast local
+    // refusal must not exhaust the retry budget before a leader can exist.
+    let deadline=std.sys.Clock.now()+12000000000
+    while std.sys.Clock.now()<deadline {
         for i in 0..3u64 {
+            if std.sys.Clock.now()>=deadline { break }
             let server=cfg.voters[i]
             if find_leader(server,i+1,ctx,secret) ?? false {
                 let dest=config.clone()
@@ -35,7 +39,8 @@ priv fn cluster_client(config: Options,args: Vec<str>,offset: u64,secret: Vec<u8
                 return client(dest,args,offset,secret)?
             }
         }
-        let _=System.pause_us(300000)
+        let _=System.pause_us(200000)
     }
-    fail Invalid {}
+    std.sys.Stdio.eprintln("bloodkv: could not discover a quorum-confirmed leader. No command was submitted.")
+    2
 }
