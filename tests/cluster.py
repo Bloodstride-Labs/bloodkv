@@ -61,7 +61,7 @@ class Group:
     def path(self, i):
         return self.home / f"node-{i + 1}"
 
-    def start(self, i):
+    def start(self, i, *, prefix=()):
         assert i not in self.nodes
         self.clients[i].connection_pool.disconnect()
         args = [
@@ -85,7 +85,7 @@ class Group:
         ]
         if self.network:
             args = self.network.command(i, args)
-        self.nodes[i] = subprocess.Popen(args, cwd=self.path(i))
+        self.nodes[i] = subprocess.Popen([*prefix, *args], cwd=self.path(i))
 
     def kill(self, i):
         proc = self.nodes.pop(i)

@@ -30,25 +30,8 @@ priv fn broadcast(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.Clock
         } }
     }
     flush_voter(mut q)?
-    let confirmed=false
-    let highest=term
-    for to in sent {
-        let response=try { receive_answer(q.links[to])? } catch { Invalid {} => {
-            close_link(mut q,to)
-            q.retry[to]=std.sys.Clock.now()+400000000
-            continue
-        } }
-        if response.term>highest { highest=response.term }
-        if response.term!=term { continue }
-        if response.ok {
-            q.next[to]=through[to]+1
-            if through[to]==last { confirmed=true }
-        } else if q.next[to]>1 {
-            let prior=q.next[to]-1
-            q.next[to]=if response.hint<prior { response.hint+1 } else { prior }
-        }
-    }
-    if highest>term { step_down(mut q,highest)?;return false }
+    let confirmed=collect_acks(mut q,sent,through,term,last)?
+    if q.leader!=q.disk.node || q.disk.term!=term { return false }
     // Also advance a laggard even if the other voter was sufficient.
     // Snapshot transfer and prefix repair use the bounded catch-up path.
     if confirmed {
@@ -78,6 +61,9 @@ priv fn read_barrier(mut q: Quorum,grouped: bool) -> bool needs { System,std.sys
 priv fn confirm_prefix(mut q: Quorum,grouped: bool) -> bool needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
     q.confirmed_here=false
     if q.leader!=q.disk.node { return false }
+    // The first message carrying a newly compacted commit may trigger
+    // follower snapshot I/O, even when that next message is a GET.
+    if q.disk.floor>q.announced_floor { return majority(mut q)? }
     if q.disk.committed==q.disk.last && !q.flushing {
         let term=q.disk.term
         let last=q.disk.last
@@ -106,7 +92,7 @@ priv fn confirm_prefix(mut q: Quorum,grouped: bool) -> bool needs { System,std.s
             }
             if answer.term>q.disk.term { step_down(mut q,answer.term)? }
             if q.leader!=q.disk.node || q.disk.term!=term { return false }
-            if answer.ok && answer.term==term {
+            if answer.ok && answer.term==term && answer.hint>=last {
                 q.last_rpc_voter=to
                 if !q.local { record_latency(mut q,to,std.sys.Clock.now()-start) }
                 if q.local && optimized && answer.hint==last {

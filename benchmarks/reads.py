@@ -31,7 +31,9 @@ def cpu_ticks(pids):
 
 
 @contextmanager
-def load_target(home, program, is_voter, spin, pin, tcp=False, network=None):
+def load_target(
+    home, program, is_voter, spin, pin, tcp=False, network=None, serial=False
+):
     launch = voters if is_voter else reference
     options = (
         {"server_args": ("--read-spin-us", str(spin))}
@@ -39,7 +41,7 @@ def load_target(home, program, is_voter, spin, pin, tcp=False, network=None):
         else {}
     )
     if tcp:
-        options["server_args"] = ("--peer-tcp",)
+        options["server_args"] = ("--peer-tcp", *options.get("server_args", ()))
     with launch(home, program, network=network, **options) as (
         primary,
         followers,
@@ -66,7 +68,16 @@ def load_target(home, program, is_voter, spin, pin, tcp=False, network=None):
             for i in range(16)
         ]
         for k, v in rows:
-            assert checked(primary, ("SET", k, v), not is_voter)
+            if serial:
+                # Setup is sequential too. No client pipeline is used.
+                with primary.client() as seed:
+                    assert seed.set(k, v)
+                    if not is_voter:
+                        assert seed.execute_command("WAIT", 1, 5000) >= 1
+                        local, remote = seed.execute_command("WAITAOF", 1, 1, 5000)
+                        assert local == 1 and remote >= 1
+            else:
+                assert checked(primary, ("SET", k, v), not is_voter)
         if is_voter:
             index = primary.info("replication")["commit_index"]
             eventually(

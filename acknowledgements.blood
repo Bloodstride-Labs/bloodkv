@@ -1,0 +1,126 @@
+namespace bloodkv
+
+// The ordinary window remains 500 ms. If there is no durable majority yet,
+// keep the original append in flight for up to 1.6 s total after our flush.
+// All peers share the deadline. The shortest election interval is 2.4 s.
+pub const ACK_NORMAL: u64 = 500000000
+pub const ACK_LIMIT: u64 = 1600000000
+
+// A partial response returns false and keeps the descriptor
+// armed for whatever direction OpenSSL requests. Invalid input closes it.
+priv fn read_ack(link: Stream,mut chunk: std.bytes.Bytes,mut flags: i32,mut reply: Answer) -> bool needs { System } fails { Invalid } {
+    let data=[0u8;256]
+    let n=read_stream(link,mut data)
+    if n<=0 {
+        flags=want(link.tls,n)
+        require(flags!=0)?
+        return false
+    }
+    chunk.push_bytes(data[0..n.to_u64()])
+    require(chunk.len()<=256)?
+    let parsed=try { parse(chunk.view_of(),0)? } catch {
+        Partial {} => {
+            flags=1
+            return false
+        },
+        _ => ?
+    }
+    require(parsed.args.len()==3 && parsed.next==chunk.len() && System.tls_pending(link.tls)==0)?
+    let term=decimal_field(parsed.args[0])?
+    let hint=decimal_field(parsed.args[2])?
+    let status=text(parsed.args[1])
+    require(term>0 && (status=="0" || status=="1"))?
+    require(System.io_mode(link.fd,0x5421,[0])==0)?
+    reply.term=term
+    reply.ok=status=="1"
+    reply.hint=hint
+    true
+}
+
+priv fn abandon_ack(mut q: Quorum,to: u64) needs { System,std.sys.Clock } {
+    close_link(mut q,to)
+    q.retry[to]=std.sys.Clock.now()+400000000
+}
+
+priv fn collect_acks(mut q: Quorum,sent: Vec<u64>,through: Vec<u64>,term: u64,last: u64) -> bool
+    needs { System,std.sys.Clock,std.sys.Fs } fails { Invalid } {
+    if sent.is_empty() { return false }
+    let started=std.sys.Clock.now()
+    let deadline=started+ACK_NORMAL
+    let events=[-1i32,1i32,-1i32,1i32,-1i32,1i32,-1i32,1i32]
+    let waiting=0u64
+    let chunks=Vec.filled<std.bytes.Bytes>(4,std.bytes.Bytes.new())
+    for to in sent {
+        let fd=q.links[to].fd
+        // FIONBIO keeps a partial TLS record or session ticket from
+        // consuming a second socket timeout after poll indicates readiness.
+        if System.io_mode(fd,0x5421,[1])!=0 {
+            abandon_ack(mut q,to)
+            continue
+        }
+        events[to*2]=fd
+        waiting+=1
+    }
+    let confirmed=false
+    let highest=term
+    while waiting>0 && highest==term {
+        let now=std.sys.Clock.now()
+        if now>=deadline {
+            if confirmed || deadline==started+ACK_LIMIT { break }
+            q.extended_waits+=1
+            deadline=started+ACK_LIMIT
+            continue
+        }
+        let ms=((deadline-now+999999)/1000000).to_i32()
+        let ready=System.poll(mut events,4,ms)
+        if ready<0 || std.sys.Clock.now()>=started+ACK_LIMIT { break }
+        if ready==0 { continue }
+        for to in sent {
+            let slot=to*2
+            if events[slot]<0 || events[slot+1]>>16==0 { continue }
+            let reply=Answer {term:0,ok:false,hint:0}
+            let full=try {
+                read_ack(q.links[to],mut chunks[to],mut events[slot+1],mut reply)?
+            } catch {
+                Invalid {} => {
+                    abandon_ack(mut q,to)
+                    events[slot]=-1
+                    waiting-=1
+                    continue
+                }
+            }
+            if !full { continue }
+            if reply.term>highest { highest=reply.term }
+            if reply.term==term {
+                if reply.ok {
+                    if reply.hint<through[to] {
+                        abandon_ack(mut q,to)
+                    } else {
+                        q.next[to]=through[to]+1
+                        if through[to]==last {
+                            confirmed=true
+                            q.announced_floor=q.disk.floor
+                        }
+                    }
+                } else if q.next[to]>1 {
+                    let prior=q.next[to]-1
+                    q.next[to]=if reply.hint<prior { reply.hint+1 } else { prior }
+                }
+            }
+            events[slot]=-1
+            waiting-=1
+        }
+        // One complete confirmation is enough. Do not spend the extended
+        // budget on a slow third voter once the majority has replied.
+        if confirmed && deadline!=started+ACK_NORMAL { break }
+    }
+    for to in sent {
+        if events[to*2]>=0 {
+            q.expired_acks+=1
+            // Never let a late reply become the answer to a new RPC.
+            abandon_ack(mut q,to)
+        }
+    }
+    if highest>term { step_down(mut q,highest)?;return false }
+    confirmed
+}

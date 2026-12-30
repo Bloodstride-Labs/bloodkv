@@ -199,6 +199,9 @@ def timed(client, is_voter, read, clocks, name, depth, count, r):
     checks = after.get("rpc_read_checks", 0) - before.get("rpc_read_checks", 0)
     if name == "BloodKV":
         assert count <= checks <= count * depth, (depth, checks, count)
+        if depth == 1:
+            assert checks == count and after["pipeline_gets"] == before["pipeline_gets"]
+            assert after["pipeline_groups"] == before["pipeline_groups"]
     return {
         "name": name,
         "round": r,
@@ -228,6 +231,7 @@ def run(a):
         "kernel": platform.release(),
         "driver": redis.__version__,
         "wire": a.wire,
+        "serial_only": a.depths == [1],
         "cpus": pin,
         "depths": a.depths,
         "rounds": a.rounds,
@@ -259,7 +263,14 @@ def run(a):
             print("Starting", name, version, flush=True)
             target = resources.enter_context(
                 load_target(
-                    home, str(path), voter, None, pin, tcp=voter, network=network
+                    home,
+                    str(path),
+                    voter,
+                    None,
+                    pin,
+                    tcp=voter,
+                    network=network,
+                    serial=a.depths == [1],
                 )
             )
             network.check(target[3])

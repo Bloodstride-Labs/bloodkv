@@ -1,6 +1,7 @@
 namespace bloodkv
 
 extern service System {
+    fn io_mode(fd: i32,cmd: u64,@ptr enabled: [i32]) -> i32 = "ioctl"
     fn data_sync(fd: i32) -> i32 = "fdatasync"
     fn pair(domain: i32, kind: i32, protocol: i32, @ptr mut fds: [i32]) -> i32 = "socketpair"
     fn pid() -> i32 = "getpid"

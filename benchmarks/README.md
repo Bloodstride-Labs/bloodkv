@@ -1,6 +1,6 @@
 # BloodKV benchmarks
 
-[TCP-only results](TCP_RESULTS.md) · [Method](TCP.md) · [Ubuntu runner](HOSTED.md) · [WSL2 and TCP control](LOCAL.md) · [0.7.0 adaptive reads](ADAPTIVE.md) · [0.6.0 single-client GET](READS.md) · [Cluster results with synchronous replication](DURABLE.md) · [One-client samples](sync-1.json) · [Eight-client samples](sync-8.json)
+[Serial TCP reads](SERIAL.md) · [0.9.0 TCP-only results](TCP_RESULTS.md) · [Method](TCP.md) · [Ubuntu runner](HOSTED.md) · [WSL2 and TCP control](LOCAL.md) · [0.7.0 adaptive reads](ADAPTIVE.md) · [0.6.0 single-client GET](READS.md) · [Cluster results with synchronous replication](DURABLE.md) · [One-client samples](sync-1.json) · [Eight-client samples](sync-8.json)
 
 The results below are for earlier standalone releases.
 

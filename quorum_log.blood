@@ -27,6 +27,9 @@ struct Quorum {
     confirmed_here: bool = false
     local_checks: u64 = 0
     rpc_checks: u64 = 0
+    extended_waits: u64 = 0
+    announced_floor: u64 = 0
+    expired_acks: u64 = 0
     last_rpc_voter: u64 = 0
     probe_latency: Vec<u64> = [0,0,0,0]
     pipeline_gets: u64 = 0
