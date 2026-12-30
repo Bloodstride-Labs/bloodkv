@@ -38,7 +38,7 @@ if [[ $mode == tcp ]]; then
     for driver in wire client; do
         extra=()
         if [[ $driver == wire ]];then extra=(--wire);fi
-        sudo unshare -n /usr/bin/python3 -u current/benchmarks/network_reads.py "${args[@]}" "${extra[@]}" --out "$results/tcp-$driver.json"
+        sudo unshare -n /usr/bin/python3 -B -u current/benchmarks/network_reads.py "${args[@]}" "${extra[@]}" --out "$results/tcp-$driver.json"
     done
     exit
 fi

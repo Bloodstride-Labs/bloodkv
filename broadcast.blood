@@ -66,12 +66,16 @@ priv fn broadcast(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.Clock
 // Every admitted read requires a new observation from a second voter.
 // Normal heartbeat scheduling still reaches all voters, even under read load.
 priv fn read_quorum(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
-    let confirmed=confirm_prefix(mut q)?
+    read_barrier(mut q,false)?
+}
+
+priv fn read_barrier(mut q: Quorum,grouped: bool) -> bool needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
+    let confirmed=confirm_prefix(mut q,grouped)?
     if confirmed && !q.confirmed_here { q.rpc_checks+=1 }
     confirmed
 }
 
-priv fn confirm_prefix(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
+priv fn confirm_prefix(mut q: Quorum,grouped: bool) -> bool needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
     q.confirmed_here=false
     if q.leader!=q.disk.node { return false }
     if q.disk.committed==q.disk.last && !q.flushing {
@@ -92,7 +96,7 @@ priv fn confirm_prefix(mut q: Quorum) -> bool needs { System,std.sys.Fs,std.sys.
                 return true
             }
             let answer=if optimized {
-                try { probe_vote(q.links[to],q.probe,vote_window(q))? } catch { Invalid {} => {
+                try { probe_vote(q.links[to],q.probe,if grouped && q.adaptive { 0u64 } else { vote_window(q) },grouped)? } catch { Invalid {} => {
                     close_link(mut q,to)
                     q.retry[to]=std.sys.Clock.now()+400000000
                     continue

@@ -391,7 +391,7 @@ priv fn process_peer(mut db: Store,mut c: Peer,mut j: Journal,mut pending: u64,m
             let next=if buffered==0 && c.authenticated && j.ready && c.inbox.len()==0 { get_frame(db,buf[0..size],0,mut c.outbox,if c.tls==0 { fd } else { -1 }) } else { 0u64 }
             if j.quorum.disk.node!=0 && c.tls!=0 && c.inbox.len()==0 && c.outbox.len()==0 {
                 if fast_heartbeat(mut j.quorum,buf[0..size],mut c.outbox)? {
-                    j.quorum.hot=true
+                    j.quorum.hot= !j.quorum.adaptive || size!=j.quorum.probe.grouped.len()
                     next=size
                 } else if c.authenticated && !j.quorum.grouping && j.quorum.leader==j.quorum.disk.node {
                     // Obtain a new read index after receiving the complete GET.

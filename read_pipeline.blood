@@ -22,7 +22,7 @@ priv fn confirm_pipeline(db: Store,mut q: Quorum,input: [u8],begin: u64,mut out:
     if end==first.end+2 { return begin }
     // The single-threaded dispatcher performs no client mutation or
     // further admission between this confirmation and the last lookup.
-    let valid=read_quorum(mut q)?
+    let valid=read_barrier(mut q,true)?
     let at=begin
     q.pipeline_groups+=1
     while at<end {

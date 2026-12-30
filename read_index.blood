@@ -8,6 +8,7 @@ struct Probe {
     index: u64 = 0
     leader: u64 = 0
     frame: std.bytes.Bytes = std.bytes.Bytes.new()
+    grouped: std.bytes.Bytes = std.bytes.Bytes.new()
     expected: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
@@ -22,17 +23,24 @@ priv fn prepare_probe(mut q: Quorum) {
     let index=q.disk.last
     let leader=q.leader
     let frame=encode_packet(q,Packet { op:"append",from:leader,term,prev:index,prior:term,commit:index })
+    // An empty AppendEntries has extra=0. Its optional payload is a
+    // scheduling hint only. It never creates a log entry or a new vote.
+    let grouped=encode_packet(q,Packet {op:"append",from:leader,term,prev:index,prior:term,commit:index,
+        bytes:std.bytes.of_str("batch")})
     let expected=std.bytes.Bytes.new()
     request(mut expected,[std.bytes.of_str("$term"),[49],std.bytes.of_str("$index")])
-    q.probe=Probe { term,index,leader,frame,expected }
+    q.probe=Probe { term,index,leader,frame,grouped,expected }
 }
 
 // The normal authenticated path primes this only after applying the log.
 // Match the complete original frame, including credential and roster.
 // Changes of term, prefix, role or sender require regular Raft processing.
 priv fn fast_heartbeat(mut q: Quorum, input: [u8],mut out: std.bytes.Bytes) -> bool needs { System,std.sys.Clock } fails { Invalid } {
-    if q.leader==q.disk.node || input.len()!=q.probe.frame.len() || !current_probe(q) ||
-        q.flushing || q.receiving!=0 || System.compare(input,q.probe.frame.view_of(),input.len())!=0 { return false }
+    if q.leader==q.disk.node || !current_probe(q) || q.flushing || q.receiving!=0 { return false }
+    if input.len()==q.probe.frame.len() {
+        if System.compare(input,q.probe.frame.view_of(),input.len())!=0 { return false }
+    } else if input.len()!=q.probe.grouped.len() ||
+        System.compare(input,q.probe.grouped.view_of(),input.len())!=0 { return false }
     if term_at(q,q.disk.last)?!=q.disk.term { return false }
     // An existing randomized deadline that is still at least a full
     // minimum election interval away already covers this heartbeat.
@@ -41,8 +49,9 @@ priv fn fast_heartbeat(mut q: Quorum, input: [u8],mut out: std.bytes.Bytes) -> b
     true
 }
 
-priv fn probe_vote(stream: Stream, p: Probe, spin_ns: u64) -> Answer needs { System,std.sys.Clock } fails { Invalid } {
-    send_all(stream,p.frame.view_of())?
+priv fn probe_vote(stream: Stream, p: Probe, spin_ns: u64, grouped: bool) -> Answer needs { System,std.sys.Clock } fails { Invalid } {
+    if grouped { send_all(stream,p.grouped.view_of())? }
+    else { send_all(stream,p.frame.view_of())? }
     if spin_ns!=0 {
         // At the deadline the usual bounded TLS read takes over.
         let flags=[stream.fd,1i32]
@@ -68,6 +77,10 @@ test "the empty append codec is scoped to one applied prefix and term" {
         let out=std.bytes.Bytes.new()
         assert fast_heartbeat(mut q,frame,mut out)?
         assert out.len()>0
+        let grouped=q.probe.grouped.view_of().to_vec()
+        assert fast_heartbeat(mut q,grouped,mut out)?
+        grouped[grouped.len()-3]=0
+        assert !fast_heartbeat(mut q,grouped,mut out)?
         let bad=frame.clone()
         bad[bad.len()-1]=0
         assert !fast_heartbeat(mut q,bad,mut out)?
