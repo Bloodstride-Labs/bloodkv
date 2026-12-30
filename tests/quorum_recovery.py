@@ -12,14 +12,41 @@ import redis
 from cluster import Group, refused
 
 
-def checked_bytes(path):
-    buf = path.read_bytes()
-    assert int.from_bytes(buf[:4], "little") == zlib.crc32(buf[4:])
-    return buf[4:]
-
-
 def state(g, i):
-    return json.loads(checked_bytes(g.path(i) / "quorum" / "state"))
+    """Decode and check each frame without asking the running node."""
+    raw = (g.path(i) / "quorum" / "state").read_bytes()
+    assert raw[:5] == b"BQR2\n"
+    pos = 5
+    chain = 0
+    rows = {}
+    meta = None
+    while pos < len(raw):
+        assert pos + 8 <= len(raw)
+        size = int.from_bytes(raw[pos : pos + 4], "little")
+        expected = int.from_bytes(raw[pos + 4 : pos + 8], "little")
+        pos += 8
+        data = raw[pos : pos + size]
+        assert size and len(data) == size
+        chain = zlib.crc32(data, chain)
+        assert expected == chain
+        if meta is None:
+            meta = json.loads(data)
+            required = meta["last"]
+            meta["last"] = meta["floor"]
+        elif data.startswith(b"C"):
+            commit = int(data[1:])
+            assert meta["committed"] < commit <= meta["last"]
+            meta["committed"] = commit
+        else:
+            assert data.startswith(b"*3\r\n")
+            index = int(data.split(b"\r\n", 3)[2])
+            assert index == meta["last"] + 1
+            meta["last"] = index
+            rows[index] = data
+        pos += size
+    assert meta["last"] >= required
+    meta["entries"] = rows
+    return meta
 
 
 def caught(g, node, minimum, seconds=25):
@@ -42,11 +69,9 @@ def exercise(g):
     g.kill(down)
     masters = g.clients[lead]
     assert masters.set("sync-check", "must-exist-before-ack")
-    index = state(g, lead)["committed"]
+    index = state(g, lead)["last"]
     assert state(g, other)["last"] == index
-    stored = [
-        checked_bytes(g.path(i) / "quorum" / f"log-{index}") for i in (lead, other)
-    ]
+    stored = [state(g, i)["entries"][index] for i in (lead, other)]
     assert stored[0] == stored[1] and b"must-exist-before-ack" in stored[0]
     print("Matching durable entry on the only two available nodes at ACK", flush=True)
     # Make the snapshot larger than a single transfer chunk.
@@ -57,9 +82,9 @@ def exercise(g):
     assert masters.set("counter", 0)
     for i in range(270):
         assert masters.incr("counter") == i + 1
-    idx = state(g, lead)["committed"]
+    idx = state(g, lead)["last"]
     assert state(g, lead)["floor"] >= 256
-    assert len(list((g.path(lead) / "quorum").glob("log-*"))) < 30
+    assert len(state(g, lead)["entries"]) < 30
     g.start(down)
     caught(g, down, idx)
     assert state(g, down)["floor"] >= 256
@@ -72,7 +97,7 @@ def exercise(g):
     assert g.clients[primary].get("sync-check") == b"must-exist-before-ack"
     assert g.clients[primary].incr("counter") == 271
     g.start(lead)
-    caught(g, lead, state(g, primary)["committed"])
+    caught(g, lead, state(g, primary)["last"])
     # Simultaneous partition. Two stopped peers must not let the
     # isolated leader return a success reply, even on an existing socket.
     blocked = sorted(set(g.nodes) - {primary})

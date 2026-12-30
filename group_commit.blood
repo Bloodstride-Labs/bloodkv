@@ -1,0 +1,100 @@
+namespace bloodkv
+
+struct Waiting {
+    fd: i32
+    words: Vec<Vec<u8>>
+    response: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+// Collect only complete, single requests from separate connections that
+// were ready in the same poll. Never delay a request to grow a batch.
+// Eight requests of at most 16 KiB and eight keys each leave ample room
+// for the resulting records, absolute deadlines and integer expansion.
+priv fn groupable(args: Vec<Vec<u8>>, size: u64) -> bool {
+    if size>16384 || args.len()<2 || args.len()>17 { return false }
+    let op=text(args[0]).upper()
+    if op=="DEL" { return args.len()<=9 }
+    op=="INCR" || op=="INCRBY" || op=="DECR" || op=="DECRBY" ||
+        op=="SET" || op=="MSET" || op=="MSETNX" || op=="GET"
+}
+
+priv fn publish_change(mut db: Store, mut q: Quorum, change: std.bytes.Bytes) -> bool needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
+    require(change.len()>0 && change.len()<=MAX_VALUE)?
+    let item=Entry { term:q.disk.term,effect:change.view_of().to_vec() }
+    append_vote_log(mut q,item)?
+    // There is no client-visible state between application and confirmation.
+    // The majority must have durable entries before any successful reply.
+    if !majority(mut q)? {
+        restore_committed(mut db,mut q)?
+        return false
+    }
+    q.disk.committed=q.disk.last
+    q.applied=q.disk.committed
+    db.dirty=false
+    compact_quorum(db,mut q)?
+    true
+}
+
+priv fn changed_keys(mut keys: Vec<Vec<u8>>,args: Vec<Vec<u8>>) {
+    let op=text(args[0]).upper()
+    let step=if op=="MSET" || op=="MSETNX" { 2u64 } else { 1u64 }
+    let end=if op=="DEL" || step==2 { args.len() } else { 2u64 }
+    let i=1u64
+    while i<end {
+        if !keys.contains(args[i]) { keys.push(args[i].clone()) }
+        i+=step
+    }
+}
+
+priv fn commit_ready(mut db: Store,mut q: Quorum,mut clients: Vec<Peer>,mut pending: u64) needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
+    if q.waiting.is_empty() { return }
+    let begin=0u64
+    while begin<q.waiting.len() {
+        let end=if q.waiting.len()-begin>8 { begin+8 } else { q.waiting.len() }
+        let keys=Vec.new<Vec<u8>>()
+        let error=""
+        let needs_write=for i in begin..end {
+            if text(q.waiting[i].words[0]).upper()!="GET" { break true }
+        } else { false }
+        let valid=if needs_write { majority(mut q)? } else { read_quorum(mut q)? }
+        if !valid {
+            error="-CLUSTERDOWN no voting majority\r\n"
+        } else {
+            // A command observes all earlier commands in this batch. A
+            // repeated key enters the log once with its final value.
+            for i in begin..end {
+                db.dirty=false
+                let response=std.bytes.Bytes.new()
+                try { execute(mut db,q.waiting[i].words,now_ms(),mut response)? } catch {
+                    Invalid {} => response.push_str("-ERR invalid command arguments\r\n")
+                }
+                if db.dirty { changed_keys(mut keys,q.waiting[i].words) }
+                q.waiting[i].response=move response
+            }
+            if !keys.is_empty() {
+                let delta=std.bytes.Bytes.new()
+                for key in keys { encode_key(db,key,mut delta) }
+                if !publish_change(mut db,mut q,delta)? {
+                    error="-TRYAGAIN write outcome unknown, check before retrying\r\n"
+                }
+            }
+        }
+        for i in begin..end {
+            let task=q.waiting[i]
+            for n in 0..clients.len() {
+                if clients[n].fd!=task.fd { continue }
+                let size=task.response.len()
+                if !error.is_empty() { clients[n].outbox.push_str(error) }
+                else if pending+size>QUEUE_LIMIT {
+                    clients[n].quitting=true
+                    clients[n].outbox.push_str("-ERR response capacity exceeded, reconcile write\r\n")
+                } else { clients[n].outbox.push_bytes(task.response.view_of()) }
+                pending+=clients[n].outbox.len()
+                clients[n].want=4
+                break
+            }
+        }
+        begin=end
+    }
+    q.waiting.clear()
+}

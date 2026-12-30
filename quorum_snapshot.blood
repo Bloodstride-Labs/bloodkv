@@ -14,9 +14,8 @@ priv fn compact_quorum(db: Store,mut q: Quorum) needs { std.sys.Fs,System } fail
     let term=term_at(q,q.applied)?
     let bytes=snapshot_bytes(db)
     durable_file("quorum/image-${q.applied}",bytes.view_of())?
-    q.disk.floor=q.applied
-    q.disk.floor_term=term
-    save_term(q.disk)?
+    let applied=q.applied
+    set_floor(mut q,applied,term,true)?
     retire_prefix(old,q.disk)
 }
 
@@ -27,11 +26,7 @@ priv fn install_image(mut db: Store,mut q: Quorum,index: u64,term: u64) needs { 
     let old=q.disk.clone()
     let keep=index<=q.disk.last && term_at(q,index)?==term
     durable_file("quorum/image-$index",q.incoming.view_of())?
-    q.disk.floor=index
-    q.disk.floor_term=term
-    if !keep { q.disk.last=index }
-    q.disk.committed=index
-    save_term(q.disk)?
+    set_floor(mut q,index,term,keep)?
     db=move next
     q.applied=index
     q.incoming=std.bytes.Bytes.new()

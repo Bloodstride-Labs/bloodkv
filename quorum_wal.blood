@@ -1,0 +1,173 @@
+namespace bloodkv
+
+// The voter file is a checkpoint of hard state followed by an ordered,
+// CRC-chained suffix. Appending and syncing an entry does not replace a
+// directory entry. Elections and checkpoints still publish by atomic rename.
+pub const VOTER_MAX: u64 = 150994944
+
+priv fn wal_open(mut q: Quorum) needs { System } fails { Invalid } {
+    let fd=System.open(z("quorum/state"),0xa0402,0)
+    require(fd>=0)?
+    if q.wal>=0 { let _=System.close(q.wal) }
+    q.wal=fd
+}
+
+priv fn wal_frame(mut wire: std.bytes.Bytes, i: u64, item: Entry, seed: u32) -> u32 needs { System } fails { Invalid } {
+    let body=std.bytes.Bytes.new()
+    request(mut body,[std.bytes.of_str("$i"),std.bytes.of_str("${item.term}"),item.effect.clone()])
+    frame_record(mut wire,body.view_of(),seed)?
+}
+
+priv fn wal_write(mut q: Quorum, data: [u8], next: u32, stable: bool) needs { System } fails { Invalid } {
+    require(q.wal>=0 && q.wal_size+data.len()<=VOTER_MAX)?
+    send(q.wal,data)?
+    q.flushing=true
+    if stable { flush_voter(mut q)? }
+    q.wal_size+=data.len()
+    q.chain=next
+}
+
+priv fn flush_voter(mut q: Quorum) needs { System } fails { Invalid } {
+    if q.flushing {
+        require(System.data_sync(q.wal)==0)?
+        q.flushing=false
+    }
+}
+
+priv fn checkpoint_state(mut q: Quorum) needs { System,std.sys.Fs } fails { Invalid } {
+    let state=q.disk.clone()
+    require(state.last-state.floor==q.entries.len())?
+    let wire=std.bytes.Bytes.new()
+    wire.push_str("BQR2\n")
+    let head=std.bytes.of_str(std.json.encode(state))
+    let seed=frame_record(mut wire,head,0)?
+    for n in 0..q.entries.len() {
+        seed=wal_frame(mut wire,state.floor+n+1,q.entries[n],seed)?
+    }
+    require(wire.len()<=VOTER_MAX)?
+    let path="quorum/.pending"
+    try {
+        std.sys.Fs.write_durable(path,wire.view_of(),.Stable)?
+        std.sys.Fs.rename(path,"quorum/state")?
+    } catch { std.sys.IoError { .. } => fail Invalid {} }
+    directory_sync("quorum")?
+    wal_open(mut q)?
+    q.chain=seed
+    q.stable_commit=q.disk.committed
+    q.wal_size=wire.len()
+}
+
+priv fn commit_frame(mut wire: std.bytes.Bytes,q: Quorum) -> u32 needs { System } fails { Invalid } {
+    if q.stable_commit==q.disk.committed { return q.chain }
+    require(q.stable_commit<q.disk.committed && q.disk.committed<=q.disk.last)?
+    frame_record(mut wire,std.bytes.of_str("C${q.disk.committed}"),q.chain)?
+}
+
+priv fn save_commit(mut q: Quorum) needs { System } fails { Invalid } {
+    if q.disk.committed==q.stable_commit { return }
+    let wire=std.bytes.Bytes.new()
+    let next=commit_frame(mut wire,q)?
+    wal_write(mut q,wire.view_of(),next,true)?
+    q.stable_commit=q.disk.committed
+}
+
+priv fn truncate_tail(mut q: Quorum, through: u64) needs { System,std.sys.Fs } fails { Invalid } {
+    require(through>=q.disk.committed && through<=q.disk.last)?
+    while q.disk.last>through {
+        let _=try { q.entries.pop()? } catch { _ => fail Invalid {} }
+        q.disk.last-=1
+    }
+    checkpoint_state(mut q)?
+}
+
+priv fn set_floor(mut q: Quorum, through: u64, term: u64, keep: bool) needs { System,std.sys.Fs } fails { Invalid } {
+    let suffix=Vec.new<Entry>()
+    if keep && through<q.disk.last {
+        for i in through..q.disk.last { suffix.push(q.entries[i-q.disk.floor].clone()) }
+    }
+    q.entries=move suffix
+    q.disk.floor=through
+    q.disk.floor_term=term
+    q.disk.last=through+q.entries.len()
+    q.disk.committed=through
+    checkpoint_state(mut q)?
+}
+
+priv fn validate_state(state: Durable,cfg: Membership,node: u64) fails { Invalid } {
+    require(state.node==node && node>=1 && node<=3 && state.roster==std.json.encode(cfg))?
+    require(state.vote<=3 && state.floor<=state.committed && state.committed<=state.last)?
+    require(state.floor_term<=state.term && state.last-state.floor<=8192)?
+}
+
+priv fn open_quorum(mut q: Quorum,cfg: Membership,node: u64) needs { System,std.sys.Fs } fails { Invalid } {
+    let meta=try { std.sys.Fs.lstat("quorum/state")? } catch { _ => fail Invalid {} }
+    require(meta.kind is .File && (meta.mode&63)==0 && meta.len<=VOTER_MAX)?
+    let log=try { std.sys.Fs.read("quorum/state")? } catch { _ => fail Invalid {} }
+    require(log.len()>13 && text(log[0..5])=="BQR2\n")?
+    let pos=5u64
+    let chain=0u32
+    let previous=0u64
+    let required=0u64
+    while pos<log.len() {
+        require(pos+8<=log.len())?
+        let n=u32le(log,pos).to_u64()
+        let expected=u32le(log,pos+4)
+        let begin=pos+8
+        let end=begin+n
+        require(n>0 && n<=MAX_FRAME && end<=log.len())?
+        let body=log[begin..end]
+        chain=checksum(chain,body)
+        require(chain==expected)?
+        if pos==5 {
+            let state=try { std.json.decode<Durable>(text(body))? } catch { _ => fail Invalid {} }
+            validate_state(state,cfg,node)?
+            required=state.last
+            previous=state.floor_term
+            q.disk=state
+            q.disk.last=q.disk.floor
+        } else if body[0]==67 {
+            let commit=std.text.parse_u64(text(body[1..n])) ?? 0
+            require(commit>q.disk.committed && commit<=q.disk.last && q.disk.last>=required)?
+            q.disk.committed=commit
+        } else {
+            let item=entry_bytes(body,q.disk.last+1)?
+            require(item.term>=previous && item.term<=q.disk.term && q.entries.len()<8192)?
+            previous=item.term
+            q.entries.push(move item)
+            q.disk.last+=1
+        }
+        pos=end
+    }
+    require(q.disk.last>=required)?
+    validate_state(q.disk,cfg,node)?
+    q.chain=chain
+    q.stable_commit=q.disk.committed
+    q.wal_size=log.len()
+    wal_open(mut q)?
+}
+
+// Offline, one-way migration. Validate every old record before changing
+// the state pointer. The operator keeps a backup of the entire voter.
+priv fn migrate(path: str,node: u64) needs { System,std.sys.Fs,std.sys.Clock } fails { Invalid } {
+    let _=System.mask(63)
+    let lock=System.open(z("quorum/lock"),0xa0042,384)
+    require(lock>=0)?
+    defer { let _=System.close(lock) }
+    require(System.lock(lock,6)==0)?
+    let cfg=membership(path)?
+    let raw=checked_file("quorum/state",65536)?
+    let state=try { std.json.decode<Durable>(text(raw))? } catch { _ => fail Invalid {} }
+    validate_state(state,cfg,node)?
+    let q=Quorum { disk:state.clone() }
+    let previous=state.floor_term
+    for i in state.floor..state.last {
+        let item=entry_bytes(checked_file("quorum/log-${i+1}",MAX_FRAME)?,i+1)?
+        require(item.term>=previous && item.term<=state.term)?
+        previous=item.term
+        q.entries.push(move item)
+    }
+    let db=empty("")
+    restore_committed(mut db,mut q)?
+    checkpoint_state(mut q)?
+    let _=System.close(q.wal)
+}

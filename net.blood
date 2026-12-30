@@ -1,6 +1,7 @@
 namespace bloodkv
 
 extern service System {
+    fn data_sync(fd: i32) -> i32 = "fdatasync"
     fn pair(domain: i32, kind: i32, protocol: i32, @ptr mut fds: [i32]) -> i32 = "socketpair"
     fn pid() -> i32 = "getpid"
     fn parent() -> i32 = "getppid"
@@ -117,6 +118,11 @@ priv fn consume(mut db: Store,mut c: Peer,secret: Vec<u8>,mut j: Journal,config:
             continue
         }
         if j.quorum.disk.node>0 {
+            if j.quorum.grouping && j.quorum.leader==j.quorum.disk.node &&
+                request_size==c.inbox.len() && c.outbox.len()==0 && groupable(f.args,request_size) {
+                j.quorum.waiting.push(Waiting { fd:c.fd,words:f.args.clone() })
+                break
+            }
             cluster_reply(mut db,mut j.quorum,f.args,request_size,mut c.outbox)?
             if c.outbox.len()>MAX_REPLY { c.quitting=true;break }
             continue
@@ -222,7 +228,10 @@ priv fn serve(mut db: Store,config: Options,secret: Vec<u8>,interval: u64,mut j:
         let ready=System.poll(mut events,total,if cluster { 40 } else { 1000 })
         require(ready>=0)?
         let tick=std.sys.Clock.now()
-        if cluster { tick_quorum(mut db,mut j.quorum,tick)? }
+        if cluster {
+            tick_quorum(mut db,mut j.quorum,tick)?
+            j.quorum.grouping=ready>1
+        }
         if upstream>=0 && events[3+2*count]>>16!=0 {
             apply_replication(upstream,mut db,mut j,now_ms())?
         }
@@ -295,6 +304,7 @@ priv fn serve(mut db: Store,config: Options,secret: Vec<u8>,interval: u64,mut j:
                 let _=try { clients.swap_remove(i)? } catch { _ => fail Invalid {} }
             }
         }
+        if cluster { commit_ready(mut db,mut j.quorum,mut clients,mut pending)? }
     }
 }
 
