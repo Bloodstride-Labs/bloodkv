@@ -8,7 +8,7 @@ priv fn close_reads(previous: u64, now: u64) -> bool {
 
 priv fn vote_window(q: Quorum) -> u64 needs { std.sys.Clock } {
     if !q.adaptive { return q.spin_ns }
-    if close_reads(q.previous_read,std.sys.Clock.now()) { return if q.local { 95000u64 } else { 180000u64 } }
+    if close_reads(q.previous_read,std.sys.Clock.now()) { return if q.local { 95000u64 } else { 65000u64 } }
     0
 }
 
@@ -19,15 +19,30 @@ priv fn burst_budget(spacing: u64) -> u64 {
     150000+spacing*3/2
 }
 
-// Adjust only the wait strategy. These values never authorize a read.
-priv fn tcp_wait(spacing: u64,leader: bool) -> i64 {
-    if leader {
-        if spacing<=200000 { return 0 }
-        if spacing<=450000 { return 40000 }
-        return 100000
+// Estimate only time spent waiting between a reply and the next input.
+// Drop stale samples, follow a faster client immediately, and discount
+// isolated slow arrivals. This value never authorizes a read.
+priv fn observe_idle(mut q: Quorum, tick: u64) {
+    if q.local || !q.adaptive { return }
+    if !close_reads(q.previous_read,tick) {
+        q.idle_ns=0
+        q.late_ns=0
+        return
     }
-    if spacing>300000 { return 125000 }
-    (spacing/4).to_i64()
+    let sample=tick-q.previous_read
+    if q.idle_ns==0 || sample<q.idle_ns { q.idle_ns=sample }
+    else { q.idle_ns=(q.idle_ns*3+sample)/4 }
+}
+
+// Learn timer overhead separately on each server. When input has
+// already arrived by the timed wakeup, back off the next sleep. A late
+// timer can otherwise add two successive scheduler stalls per request.
+priv fn tcp_wait(idle: u64,leader: bool,penalty: u64) -> i64 {
+    let margin=if leader { 16000u64 } else { 6000u64 }
+    if idle<=margin+penalty+5000 { return 0 }
+    let gap=(idle-margin-penalty)*3/4
+    if gap>135000 { return 135000 }
+    gap.to_i64()
 }
 
 priv fn poll_burst(mut q: Quorum,mut events: [i32],total: u64) -> i32 needs { System,std.sys.Clock } {
@@ -39,16 +54,18 @@ priv fn poll_burst(mut q: Quorum,mut events: [i32],total: u64) -> i32 needs { Sy
         if !close_reads(previous,now) { return 0 }
         let spacing=now-previous
         window=if q.local { burst_budget(spacing) }
-            else if spacing<150000 { 300000u64 } else { 550000u64 }
+            else if q.idle_ns<120000 { 215000u64 } else { 395000u64 }
         // Sleep on the entire descriptor set through part of a measured
         // gap. Traffic can wake the poll early. Idle servers do not spin.
-        let gap=if !q.local { tcp_wait(spacing,q.leader==q.disk.node) }
+        let gap=if !q.local { tcp_wait(q.idle_ns,q.leader==q.disk.node,q.late_ns) }
             else if q.leader==q.disk.node { 0i64 }
             else if spacing>220000 { 65000i64 } else { 48000i64 }
         if gap>0 {
             let rc=System.timed_poll(mut events,total,[0,gap],0)
+            if !q.local && rc>0 && q.late_ns<60000 { q.late_ns+=5000 }
             if rc!=0 { return rc }
         }
+        if !q.local && q.late_ns>0 { q.late_ns-=1000 }
     }
     if window==0 { return 0 }
     let until=now+window
@@ -68,8 +85,18 @@ test "a lone read, idle gap or stale clock sample never arms a burst" {
     assert burst_budget(200000)==450000 && burst_budget(1000000)==450000
 }
 
-test "TCP polling stays bounded across changes of cadence" {
-    assert tcp_wait(90000,true)==0 && tcp_wait(90000,false)==22500
-    assert tcp_wait(340000,true)==40000 && tcp_wait(600000,true)==100000
-    assert tcp_wait(450000,false)==125000
+test "TCP waits track idle gaps without carrying a sample across a pause" {
+    let q=Quorum {adaptive:true,previous_read:500}
+    observe_idle(mut q,60500)
+    assert q.idle_ns==60000 && tcp_wait(q.idle_ns,false,0)==40500 && tcp_wait(q.idle_ns,true,0)==33000
+    observe_idle(mut q,140500)
+    assert q.idle_ns==80000
+    observe_idle(mut q,20500)
+    assert q.idle_ns==20000
+    assert tcp_wait(60000,true,40000)==0
+    assert tcp_wait(60000,true,0)<tcp_wait(60000,false,0)
+    q.late_ns=5000
+    observe_idle(mut q,1500000)
+    assert q.late_ns==0
+    assert q.idle_ns==0 && tcp_wait(0,true,0)==0 && tcp_wait(999999,false,0)==135000
 }

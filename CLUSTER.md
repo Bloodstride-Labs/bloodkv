@@ -106,6 +106,12 @@ sudo unshare -n /usr/bin/python3 tests/partition.py
 
 [Cluster transitions](quorum.blood) · [Peer protocol](quorum_rpc.blood) · [Durable state](quorum_log.blood) · [Voter log](quorum_wal.blood) · [Group commit](group_commit.blood) · [Checkpoints](quorum_snapshot.blood) · [Client routing](cluster_client.blood)
 
+## Serial polling in 0.10.1
+
+The TCP scheduler measures the gap between completing a response and readiness for the next request. A shorter observation is used immediately. A longer one contributes one quarter of the new estimate. The socket set can wake an interruptible wait early. An arrival during the timed wait reduces the next sleep, with a larger wakeup margin on the leader. Both roles cap the sleep portion at 135 µs, cap active waiting and reset the estimate after a gap longer than one millisecond. The read proof, journal flush and election rules are independent of this scheduling decision. Explicit modes and the co-located kernel path retain their existing behavior.
+
+For a longer test with one replica offline, run `python3 tests/degraded.py --count 3072` from a built checkout on a disposable Linux machine. This exercises a delayed follower checkpoint with forced TCP peers and checks rejoin, leader loss and cold recovery. The trace lives in a temporary test directory. Use a separate machine or store for any concurrent load. Never point the fixture at an existing database.
+
 ## Storage stalls in 0.10.0
 
 After the leader flushes its own entry it observes all contacted followers together using a single monotonic deadline. For the first 500 ms it collects available acknowledgements. If no voter has confirmed the required prefix, pending requests may continue up to 1.6 seconds total after the local flush. This is below the minimum 2.4-second election interval. It is a response budget, not an end-to-end request timeout. Connecting, transmitting, local storage, catch-up and scheduler delays can take additional time.
